@@ -102,6 +102,13 @@ def _point_count_from_pc(pc):
     return 0
 
 
+def _payload_core(point_cloud, n):
+    """Core flags of one voxel payload: column 5 when present, else all True (old 5-column payloads)."""
+    if point_cloud.shape[1] > 5:
+        return torch.as_tensor(point_cloud[:, 5] > 0.5)
+    return torch.ones(n, dtype=torch.bool)
+
+
 class TrainingDataset(Dataset, ABC):
     def __init__(self, voxels, augmentation, mode, max_pts, device, denoise=False, denoise_k=16, denoise_std=1.0, pointcutmix=True, pointcutmix_prob=0.25, pointcutmix_refl_dropout=0.0, density_aug=False, density_aug_prob=0.5, density_aug_spacing_min=0.01, density_aug_spacing_max=0.04, exclude_prefixes=None):
         if not voxels:
@@ -197,20 +204,28 @@ class TrainingDataset(Dataset, ABC):
     def __len__(self):
         return len(self.keys) + getattr(self, '_num_mix_slots', 0)
 
+    def _voxel_id(self, index):
+        """Id used by VoxelDifficultyTracker for this training sample."""
+        return index
+
     def _load_one_no_aug(self, index):
-        """Load one voxel: denoise, subsample only. No augmentation. Returns (pos, reflectance, y)."""
+        """Load one voxel: denoise, subsample only. No augmentation. Returns (pos, reflectance, y, core)."""
         point_cloud, _ = self._load_by_index(index)
         pos = torch.as_tensor(point_cloud[:, :3], dtype=torch.float).requires_grad_(False)
         reflectance = torch.as_tensor(point_cloud[:, self.reflectance_index], dtype=torch.float)
         y = torch.as_tensor(point_cloud[:, self.label_index], dtype=torch.float)
+        core = _payload_core(point_cloud, len(pos))
         if self.denoise:
-            pos, reflectance, y, _ = sor_filter(pos, reflectance, y, None, self.denoise_k, self.denoise_std)
+            # core rides in the edge_scores slot so the same SOR mask filters it.
+            pos, reflectance, y, core_f = sor_filter(pos, reflectance, y, core.float(), self.denoise_k, self.denoise_std)
+            core = core_f > 0.5
         if self.max_pts > 0 and len(pos) > self.max_pts:
             indices = torch.randperm(len(pos))[:self.max_pts]
             pos = pos[indices]
             reflectance = reflectance[indices]
             y = y[indices]
-        return pos, reflectance, y
+            core = core[indices]
+        return pos, reflectance, y, core
 
     def __getitem__(self, index):
         n_real = len(self.keys)
@@ -221,8 +236,8 @@ class TrainingDataset(Dataset, ABC):
         if self.mode == 'train' and self.pointcutmix and index >= n_real and self._eligible_leaf and self._eligible_wood:
             li = random.choice(self._eligible_leaf)
             wi = random.choice(self._eligible_wood)
-            leaf_pos, leaf_refl, leaf_label = self._load_one_no_aug(li)
-            wood_pos, wood_refl, wood_label = self._load_one_no_aug(wi)
+            leaf_pos, leaf_refl, leaf_label, _ = self._load_one_no_aug(li)
+            wood_pos, wood_refl, wood_label, _ = self._load_one_no_aug(wi)
             max_pts_mix = self.max_pts if self.max_pts > 0 else None  # 0 = no subsampling
             pos, reflectance, y = pointcutmix_insert(
                 leaf_pos, leaf_refl, leaf_label,
@@ -236,6 +251,7 @@ class TrainingDataset(Dataset, ABC):
                 scaling_factor = torch.tensor(1.0, dtype=pos.dtype)
             edge_scores = recompute_edge_scores(pos, y, batch=None, voxel_size=self.voxel_size)
             out_mix = Data(pos=pos, reflectance=reflectance, y=y, sf=scaling_factor, edge_scores=edge_scores)
+            out_mix.core = torch.ones(pos.size(0), dtype=torch.bool)  # mix samples: every point counts in the loss
             out_mix.group_idx = torch.tensor([0], dtype=torch.long)  # placeholder: mix samples not group-attributed
             out_mix.voxel_idx = torch.tensor([-1], dtype=torch.long)  # sentinel: mix samples not tracked
             out_mix.difficulty = torch.tensor([1.0], dtype=torch.float)  # preserve synthetic hard structure
@@ -246,15 +262,18 @@ class TrainingDataset(Dataset, ABC):
         pos = torch.as_tensor(point_cloud[:, :3], dtype=torch.float).requires_grad_(False)
         reflectance = torch.as_tensor(point_cloud[:, self.reflectance_index], dtype=torch.float)
         y = torch.as_tensor(point_cloud[:, self.label_index], dtype=torch.float)
-        
+        core = _payload_core(point_cloud, len(pos))
+
         if self.denoise:
-            pos, reflectance, y, _ = sor_filter(pos, reflectance, y, None, self.denoise_k, self.denoise_std)
-        
+            pos, reflectance, y, core_f = sor_filter(pos, reflectance, y, core.float(), self.denoise_k, self.denoise_std)
+            core = core_f > 0.5
+
         if self.max_pts > 0 and len(pos) > self.max_pts:
             indices = torch.randperm(len(pos))[:self.max_pts]
             pos = pos[indices]
             reflectance = reflectance[indices]
             y = y[indices]
+            core = core[indices]
 
         edge_scores_for_aug = recompute_edge_scores(pos, y, batch=None, voxel_size=self.voxel_size)
         
@@ -268,8 +287,9 @@ class TrainingDataset(Dataset, ABC):
         else:
             difficulty = 0.0
 
-        if self.augmentation:
-            pos, reflectance, y = augmentations(pos, reflectance, y, self.mode, edge_scores=edge_scores_for_aug, difficulty=difficulty)
+        # val_no_reflectance zeroes reflectance inside augmentations(), so it must run even with augmentation off.
+        if self.augmentation or self.mode == 'val_no_reflectance':
+            pos, reflectance, y, core = augmentations(pos, reflectance, y, self.mode, edge_scores=edge_scores_for_aug, difficulty=difficulty, core=core)
 
         local_shift = torch.mean(pos[:, :3], axis=0).requires_grad_(False)
         pos = pos - local_shift
@@ -289,10 +309,11 @@ class TrainingDataset(Dataset, ABC):
             sf=scaling_factor,
             edge_scores=edge_scores
         )
+        out.core = core
         if grid_size is not None:
             out.grid_size = grid_size
         out.group_idx = torch.tensor([self.group_indices[index]], dtype=torch.long)
-        out.voxel_idx = torch.tensor([index], dtype=torch.long)
+        out.voxel_idx = torch.tensor([self._voxel_id(index)], dtype=torch.long)
         out.difficulty = torch.tensor([difficulty], dtype=torch.float)
         return out
 
@@ -1311,6 +1332,8 @@ def _downsample_data_to_n(data, n, device=None):
         out.y = data.y[idx]
     if hasattr(data, 'edge_scores') and data.edge_scores is not None:
         out.edge_scores = data.edge_scores[idx]
+    if hasattr(data, 'core') and data.core is not None:
+        out.core = data.core[idx]
     return out
 
 
@@ -1330,6 +1353,8 @@ def _downsample_batch_to_point_budget(batch, max_points):
         batch.y = batch.y[indices]
     if hasattr(batch, 'edge_scores') and batch.edge_scores is not None:
         batch.edge_scores = batch.edge_scores[indices]
+    if hasattr(batch, 'core') and batch.core is not None:
+        batch.core = batch.core[indices]
     if hasattr(batch, 'x') and batch.x is not None:
         batch.x = batch.x[indices]
     old_batch = batch.batch
@@ -1393,28 +1418,31 @@ def point_budget_collate(samples, target_points_per_batch):
     return batch
 
 
-def create_train_loader(args, device):
-    density_aug = getattr(args, 'density_aug', False)
-    density_spacing = getattr(args, 'density_aug_spacing', [0.01, 0.04])
-    smin, smax = density_spacing[0], density_spacing[1]
-    train_dataset = TrainingDataset(
-        voxels=args.trfile,
-        augmentation=args.augmentation,
+def create_train_dataset(args, device):
+    """Build the training plots once. Cubes are re-cut every epoch by the trainer."""
+    from src.plot_dataset import PlotDataset
+    if getattr(args, 'density_aug', False):
+        raise ValueError(
+            "density_aug is not supported with the new 1 m cubes (its downsampling would drop "
+            "core flags). Turn it off."
+        )
+    return PlotDataset(
+        ply_files=args.train_files,
         mode='train',
-        device=device,
         max_pts=args.max_pts,
+        device=device,
+        augmentation=args.augmentation,
+        spacing=getattr(args, 'spacing', 0.02),
+        pointcutmix=getattr(args, 'pointcutmix', False),
+        pointcutmix_prob=getattr(args, 'pointcutmix_prob', 0.25),
         denoise=getattr(args, 'denoise', False),
         denoise_k=getattr(args, 'denoise_k', 16),
         denoise_std=getattr(args, 'denoise_std', 1.0),
-        pointcutmix=getattr(args, 'pointcutmix', False),
-        pointcutmix_prob=getattr(args, 'pointcutmix_prob', 0.25),
-        pointcutmix_refl_dropout=getattr(args, 'pointcutmix_refl_dropout', 0.0),
-        density_aug=density_aug,
-        density_aug_prob=getattr(args, 'density_aug_prob', 0.5),
-        density_aug_spacing_min=smin,
-        density_aug_spacing_max=smax,
     )
 
+
+def make_train_loader(args, train_dataset):
+    """Sampler + loader for the dataset's current cuts. Call again after every recut."""
     # Use point-budget-aware batching if specified, otherwise fixed batch size
     max_points_per_batch = getattr(args, 'max_points_per_batch', 0)
 
@@ -1524,17 +1552,25 @@ def create_train_loader(args, device):
             total_slots = len(train_sampler)
             print(f"PointCutMix: +{mix_slots} mix samples/epoch (append); {total_slots} total samples → {len(train_loader)} batches")
 
-    return train_loader, train_dataset
+    return train_loader
+
+
+def create_train_loader(args, device):
+    """Dataset plus first loader. The trainer uses create_train_dataset and make_train_loader."""
+    train_dataset = create_train_dataset(args, device)
+    return make_train_loader(args, train_dataset), train_dataset
 
 FOCUS_ONLY_PREFIXES = {'fin04-hard'}
 
 def create_test_loader(args, device):
-    test_dataset = TrainingDataset(
-        voxels=args.tefile,
-        augmentation=args.augmentation,
+    from src.plot_dataset import PlotDataset
+    test_dataset = PlotDataset(
+        ply_files=args.test_files,
         mode='test',
-        device=device,
         max_pts=args.max_pts,
+        device=device,
+        augmentation=args.augmentation,
+        spacing=getattr(args, 'spacing', 0.02),
         denoise=getattr(args, 'denoise', False),
         denoise_k=getattr(args, 'denoise_k', 16),
         denoise_std=getattr(args, 'denoise_std', 1.0),

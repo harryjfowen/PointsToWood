@@ -25,10 +25,10 @@ For the implementation described in the preprint, see the `version1.0-paper` bra
 
 ```bash
 cd pointstowood
-python predict.py --point-cloud your_plot.ply
+python predict.py your_plot.ply
 ```
 
-Output: `your_plot_p2w.ply` with per-point columns `prediction` (0 = leaf, 1 = wood) and `pwood` (0.0–1.0).
+Output: `your_plot-ptw.ply` beside the input, with all input columns plus `prediction` (0 = leaf, 1 = wood) and `pwood` (0.0–1.0). The whole plot is processed in one pass; no files are written in between.
 
 ---
 
@@ -68,31 +68,31 @@ git lfs pull
 ## Inference
 
 ```bash
-# Default (EU teacher, standard quality)
-python predict.py --point-cloud your_plot.ply
+# Default (EU teacher)
+python predict.py your_plot.ply
 
-# Biome-specific model (auto-selected by region)
-python predict.py --point-cloud your_plot.ply --region finland
-python predict.py --point-cloud your_plot.ply --region poland
-python predict.py --point-cloud your_plot.ply --region spain
-
-# Maximum accuracy
-python predict.py --point-cloud your_plot.ply --thorough
+# Biome-specific model
+python predict.py your_plot.ply --region finland
 
 # Geometry only (no reflectance)
-python predict.py --point-cloud your_plot.ply --no-refl
+python predict.py your_plot.ply --no-refl
+
+# Several plots at once
+python predict.py plot1.ply plot2.ply
 ```
 
 Key options:
 
 ```
---region finland|poland|spain   auto-select distilled biome model
---thorough                      maximum accuracy: 8 overlap offsets, 4× TTA, dual-perspective
---any-wood 0.5                  wood if any point in voxel exceeds threshold (higher recall)
---no-refl                       geometry-only mode (zeros out reflectance channel)
+--region eu|finland|poland|spain  biome model (default eu)
+--model NAME_OR_PATH              checkpoint in model/, or a path to a checkpoint
+--spacing 0.02                    cell size in metres (one brightest return per cell)
+--rotations 2                     rotations about z to average (alias --tta)
+--no-refl                         ignore reflectance
+--is-wood 0.5                     wood threshold on pwood
 ```
 
-By default, inference runs at standard quality: two scales (multi-perspective), 2× z-rotation TTA, no overlap offsets. Add `--thorough` for the highest accuracy — dense overlap, more augmentation, and dual-perspective inference — at significantly higher compute cost.
+Each plot is read in blocks and cut into 1 m cubes with a 16 cm margin, so a whole plot needs no tiling options. If a model file is a Git LFS placeholder, run `git lfs pull`.
 
 ---
 

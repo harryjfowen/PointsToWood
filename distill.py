@@ -23,6 +23,8 @@ def get_path(location: str = "") -> str:
     return os.path.join(base, location).replace("\\", "/") if location else base
 
 if __name__ == "__main__":
+    sys.exit('Distillation still uses the old voxel files and is not moved to the version3.0 cubes yet. '
+             'Use the version2.0 branch for it.')
     print('\n=== PointsToWood Distillation ===')
 
     parser = argparse.ArgumentParser(description='Distill biome-specific models from EU teacher')

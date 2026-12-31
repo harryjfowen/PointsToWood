@@ -186,29 +186,32 @@ def reflectance_label_separation(reflectance, labels, min_class_points=32):
     return float((wood.mean() - leaf.mean()).abs() / pooled_var.sqrt())
 
 
-def sparse_wood_augmentation(pos, reflectance, label, drop_range=(0.4, 0.75)):
+def sparse_wood_augmentation(pos, reflectance, label, drop_range=(0.4, 0.75), core=None):
     """Randomly drop wood points to simulate single-scan occlusion and thin-branch returns.
 
     TLS single-scan geometry (e.g. esp190 Quercus ilex) leaves far-side branches with
     only a handful of returns. Without this augmentation the model trains on dense wood
     clusters and fails on sparse thread-like structures in the field.
+
+    Returns (pos, reflectance, label, core). core is filtered the same way; None stays None.
     """
     wood_mask = label >= 0.5
     n_wood = wood_mask.sum().item()
     if n_wood < 8:
-        return pos, reflectance, label
+        return pos, reflectance, label, core
     drop_frac = torch.empty(1).uniform_(*drop_range).item()
     n_drop = int(n_wood * drop_frac)
     if n_drop == 0:
-        return pos, reflectance, label
+        return pos, reflectance, label, core
     wood_indices = torch.where(wood_mask)[0]
     keep_indices = wood_indices[torch.randperm(n_wood, device=pos.device)[n_drop:]]
     leaf_indices = torch.where(~wood_mask)[0]
     all_keep = torch.cat([leaf_indices, keep_indices]).sort().values
-    return pos[all_keep], reflectance[all_keep], label[all_keep]
+    core_out = None if core is None else core[all_keep]
+    return pos[all_keep], reflectance[all_keep], label[all_keep], core_out
 
 
-def augmentations(pos, reflectance, label, mode: str = "train", edge_scores=None, difficulty: float = 0.0):
+def augmentations(pos, reflectance, label, mode: str = "train", edge_scores=None, difficulty: float = 0.0, core=None):
     """Geometry and reflectance augmentations for TLS wood/leaf segmentation.
 
     Geometry — four independent ops, physically motivated:
@@ -230,6 +233,9 @@ def augmentations(pos, reflectance, label, mode: str = "train", edge_scores=None
     Reflectance dropout replaces values with a uniform constant c ~ U(-1, 1) rather
     than zeros. A constant input gives M_refl ≡ 0 (no local gradient) without
     teaching the model that 0.0 specifically encodes 'missing signal'.
+
+    core (optional bool per point) is filtered with the points that sparse-wood drops.
+    Returns (pos, reflectance, label, core).
     """
 
     if mode == "train":
@@ -257,7 +263,7 @@ def augmentations(pos, reflectance, label, mode: str = "train", edge_scores=None
         # context of surrounding leaf — dropping wood from pure-trunk samples is
         # a different (less realistic) physics.
         if is_mixed and torch.rand(1) < 0.20:
-            pos, reflectance, label = sparse_wood_augmentation(pos, reflectance, label)
+            pos, reflectance, label, core = sparse_wood_augmentation(pos, reflectance, label, core=core)
 
         # ---- Reflectance ----
 
@@ -298,4 +304,4 @@ def augmentations(pos, reflectance, label, mode: str = "train", edge_scores=None
     elif mode == "val_no_reflectance":
         reflectance = torch.zeros_like(reflectance)
 
-    return pos, reflectance, label
+    return pos, reflectance, label, core

@@ -9,9 +9,6 @@ import argparse, glob, os, random
 import numpy as np
 import shutil
 from src.trainer import SemanticTraining
-from src.preprocessing import preprocess
-from src.io import load_file
-from src.utils import preprocess_point_cloud_data
 import sys
 
 
@@ -40,30 +37,25 @@ if __name__ == '__main__':
                             help='Output model filename (default: <region>.pth)')
 
         # ── Data / memory ─────────────────────────────────────────────────────
-        parser.add_argument('--grid-size', type=float, nargs='+', default=[1.0, 2.0],
-                            help='Voxel grid sizes in metres (default: 1.0 2.0)')
-        parser.add_argument('--max-points-per-batch', type=int, default=32000,
-                            help='Point budget per batch — reduce if OOM (default: 32000)')
+        parser.add_argument('--spacing', type=float, default=0.02,
+                            help='Point spacing in metres: one brightest point per cell (default: 0.02)')
+        parser.add_argument('--max-points-per-batch', type=int, default=32768,
+                            help='Point budget per batch — reduce if OOM (default: 32768)')
         parser.add_argument('--accumulation-steps', type=int, default=8,
                             help='Gradient accumulation steps (default: 8)')
-        parser.add_argument('--min-points', dest='min_pts', type=int, default=2048,
-                            help='Minimum points per voxel (default: 2048)')
 
         # ── Workflow ──────────────────────────────────────────────────────────
-        parser.add_argument('--preprocess', action='store_true',
-                            help='Preprocess raw PLY files into voxels before training')
         parser.add_argument('--tune', action='store_true',
                             help='Fine-tune an existing model with a lower LR schedule')
-        parser.add_argument('--no-eval', dest='eval', action='store_const', const=None,
+        parser.add_argument('--no-eval', dest='eval', action='store_false', default=True,
                             help='Skip eval visualisation after each epoch')
         parser.add_argument('--wandb', action='store_true', default=False,
                             help='Enable Weights & Biases logging')
+        parser.add_argument('--eval-every', type=int, default=10, help=argparse.SUPPRESS)  # hidden: eval every N epochs
         parser.add_argument('--no-augmentation', dest='augmentation', action='store_false', default=True,
                             help='Disable all data augmentation (for debugging)')
         parser.add_argument('--no-difficulty-mining', dest='difficulty_mining', action='store_false', default=True,
                             help='Disable per-voxel EMA difficulty mining and adaptive group sampling')
-        parser.add_argument('--overlap', type=int, default=0,
-                            help='Additional shifted grid origins when writing training voxels (0=none, max 8). Requires re-preprocessing.')
         parser.add_argument('--num-kernel-points', type=int, nargs='+', default=[16, 16, 16],
                             help='Kernel points per SA stage: one value or three for SA1 SA2 SA3 (default: 16 16 16)')
         parser.add_argument('--epoch-steps', type=int, default=0,
@@ -80,22 +72,17 @@ if __name__ == '__main__':
                             help='False-positive penalty weight (leaf predicted as wood) (default: 0.40)')
         parser.add_argument('--contrastive-weight', type=float, default=0.1,
                             help='Supervised contrastive loss weight on FP1 features (default: 0.1, 0=off)')
-        parser.add_argument('--fine-grid-threshold', type=float, default=2.0,
-                            help='Voxels > this size (m) get flat BCE only — no focal gamma or difficulty mining (default: 2.0)')
-
         args = parser.parse_args()
-
-        args.overlap = max(0, min(8, args.overlap))
 
         if len(args.num_kernel_points) not in (1, 3):
             parser.error('--num-kernel-points expects either one value or three values for SA1 SA2 SA3')
         args.num_kernel_points = args.num_kernel_points[0] if len(args.num_kernel_points) == 1 else [int(v) for v in args.num_kernel_points]
 
         # Hard defaults (previously exposed as CLI args)
+        args.grid_size = [round(100.0 * args.spacing, 6)]  # network cell size in cm (2.0 at 2 cm)
         args.num_procs = 1
         args.checkpoint_saves = 1
         args.resolution = 0.0
-        # args.min_pts is parsed above.
         # Default per-voxel cap to the batch budget so point-budget batches do
         # not need random within-batch cropping for single large voxels.
         if args.max_pts is None:
@@ -164,16 +151,13 @@ if __name__ == '__main__':
         for f in old_checkpoints:
                 os.remove(f)
 
-        # Global pool: all raw .ply files live in data/train/, data/test/, data/eval/
-        # Voxels are per-region: data/train/voxels_{region}/ so regions never mix.
-        # --region eu/global → preprocess all files; any other region → filter by prefix.
+        # Global pool: all raw .ply files live in data/train/, data/test/, data/eval/.
+        # The plots are cut into cubes in memory during training; nothing is written to disk.
+        # --region eu/global → all files; any other region → filter by prefix.
         _data_root = os.path.join(args.wdir, 'data')
         args.train_dir = os.path.join(_data_root, 'train')
         args.test_dir  = os.path.join(_data_root, 'test')
         args.eval_dir  = os.path.join(_data_root, 'eval')
-
-        args.trfile = os.path.join(args.train_dir, f'voxels_{args.region}')
-        args.tefile = os.path.join(args.test_dir,  f'voxels_{args.region}')
 
         from src.regions import filter_ply_files, get_prefixes
         _prefixes = get_prefixes(args.region)
@@ -181,8 +165,9 @@ if __name__ == '__main__':
         def _collect_ply(directory):
             return filter_ply_files(sorted(glob.glob(os.path.join(directory, '*.ply'))), args.region)
 
-        train_files = _collect_ply(args.train_dir)
-        test_files  = _collect_ply(args.test_dir)
+        args.train_files = _collect_ply(args.train_dir)
+        args.test_files  = _collect_ply(args.test_dir)
+        train_files, test_files = args.train_files, args.test_files
 
         if args.verbose:
             _pstr = 'all' if _prefixes is None else ', '.join(_prefixes)
@@ -190,10 +175,11 @@ if __name__ == '__main__':
             print(f'Train files: {len(train_files)} | Test files: {len(test_files)}')
 
         # Eval visualization: .ply files in data/eval/, filtered by region
-        if args.eval is not None:
-            eval_files = _collect_ply(args.eval_dir)
-            if not eval_files:
-                raise ValueError(f'--eval requires at least one .ply in {args.eval_dir} matching region "{args.region}"')
+        eval_files = _collect_ply(args.eval_dir) if args.eval else []
+        if args.eval and not eval_files:
+            print(f'No eval plots in {args.eval_dir} for region "{args.region}": evaluation is off.')
+            args.eval = False
+        if args.eval:
             if isinstance(args.eval, str) and args.eval.strip():
                 name = os.path.basename(args.eval)
                 candidate = os.path.join(args.eval_dir, name)
@@ -205,73 +191,8 @@ if __name__ == '__main__':
                     raise FileNotFoundError(f'--eval file not found: {args.eval} (nor in {args.eval_dir})')
             else:
                 args.eval_files = sorted(eval_files)
-            args.eval_vxfile = os.path.join(args.eval_dir, f'eval_voxels_{args.region}')
             args.eval_collect_grid_size = 0.04
             args.eval = True
-
-        if args.preprocess:
-
-                if os.path.exists(args.trfile): shutil.rmtree(args.trfile)
-
-                if args.verbose: print('\n----- Preprocessing started -----')
-
-                for i, p in enumerate(train_files):
-                        
-                        os.makedirs(args.trfile, exist_ok=True)
-                        args.pc, args.headers = load_file(filename=p, additional_headers=True, verbose=True)
-                        args.pc, _, args.reflectance = preprocess_point_cloud_data(args.pc)
-                        args.vxfile = args.trfile
-                        args.source_file_prefix = os.path.splitext(os.path.basename(p))[0]
-                        
-                        if args.verbose: print(f'Voxelising to {args.grid_size} grid sizes')
-                        preprocess(args)
-
-                if args.test:
-
-                        if os.path.exists(args.tefile): shutil.rmtree(args.tefile)
-                        
-                        if args.verbose: print("\nTesting")
-
-                        args.mode = 'test'
-
-                        for i, p in enumerate(test_files):
-
-                                os.makedirs(args.tefile, exist_ok=True)
-                                args.pc, args.headers = load_file(filename=p, additional_headers=True, verbose=True)
-                                args.pc, _, args.reflectance = preprocess_point_cloud_data(args.pc)
-                                args.vxfile = args.tefile
-                                args.source_file_prefix = os.path.splitext(os.path.basename(p))[0]
-
-                                if args.verbose: print(f'Voxelising to {args.grid_size} grid sizes')
-                                preprocess(args)
-
-                if getattr(args, 'eval', False):
-                        if os.path.exists(args.eval_vxfile):
-                                shutil.rmtree(args.eval_vxfile)
-                        if args.verbose:
-                                print(f'\nEval preprocessing: {len(args.eval_files)} file(s)')
-                                print(f'  Eval voxel grid size: {args.eval_grid_size}m')
-                        os.makedirs(args.eval_vxfile, exist_ok=True)
-                        original_grid_sizes = args.grid_size
-                        args.grid_size = [float(args.eval_grid_size)]
-                        for eval_file in args.eval_files:
-                                if args.verbose:
-                                        print(f'  Processing: {os.path.basename(eval_file)}')
-                                args.pc, args.headers = load_file(filename=eval_file, additional_headers=True, verbose=True)
-                                args.pc, _, args.reflectance = preprocess_point_cloud_data(args.pc)
-                                if 'label' not in args.pc.columns:
-                                        args.pc['label'] = np.zeros(len(args.pc), dtype=np.int64)
-                                # Store source filename in voxel metadata for separate output.
-                                args.source_file_prefix = os.path.splitext(os.path.basename(eval_file))[0]
-                                args.vxfile = args.eval_vxfile
-                                if args.verbose:
-                                        print(f'  Voxelising to {args.grid_size} grid sizes')
-                                preprocess(args)
-                        args.grid_size = original_grid_sizes
-
-                if args.verbose:
-                        print(f'peak memory: {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6}')
-                        print(f'runtime: {(datetime.datetime.now() - start).seconds}')
 
         if args.augmentation:
                 if args.verbose: print('Training with data augmentation')

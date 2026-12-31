@@ -1,4 +1,5 @@
-from src.dataset import create_train_loader, create_test_loader, create_inference_loader, TrainingDataset, _fixed_batch_collate, FOCUS_ONLY_PREFIXES
+from src.dataset import create_train_dataset, make_train_loader, create_test_loader, create_inference_loader, TrainingDataset, _fixed_batch_collate, FOCUS_ONLY_PREFIXES
+from src.plot_dataset import PlotDataset
 from src.logger import MetricsTracker, ModelManager, HistoryLogger, WandbLogger
 from src.statistics import calculate_harmonic_metrics, print_validation_summary, update_test_metrics_with_harmonic
 from src.AnisotropicConv import AnisotropicConv
@@ -178,6 +179,19 @@ class VoxelDifficultyTracker:
                 f"mean_ema={self.ema[self.n_seen > 0].mean():.3f}")
 
 
+def _core_mask(data):
+    """Bool mask of the core points in a batch, or None when the batch has no core flags."""
+    core = getattr(data, 'core', None)
+    return None if core is None else core.view(-1).bool()
+
+
+def _select_core(mask, *tensors):
+    """Keep only the core points of each tensor. None entries pass through; mask None = no-op."""
+    if mask is None:
+        return tensors
+    return tuple(None if t is None else t[mask] for t in tensors)
+
+
 def _build_train_sampler_weights(train_dataset, edge_alpha: float = 0.0,
                                   group_multipliers: dict = None,
                                   voxel_difficulty=None, voxel_alpha: float = 0.0,
@@ -193,14 +207,17 @@ def _build_train_sampler_weights(train_dataset, edge_alpha: float = 0.0,
     if edge_alpha > 0 and edge_fracs.size >= n_real:
         weights *= 1.0 + float(edge_alpha) * edge_fracs[:n_real]
 
+    # The trackers are per home cell; index them per training cube.
+    home = np.asarray(train_dataset.home, dtype=np.int64)
+
     if voxel_difficulty is not None and voxel_alpha > 0:
-        vw = voxel_difficulty.normalised_weights()  # centred on 1.0
+        vw = voxel_difficulty.normalised_weights()[home]  # centred on 1.0
         weights *= 1.0 + float(voxel_alpha) * (vw - 1.0)
 
     if coverage_tracker is not None and unseen_boost > 1.0:
         n_seen = getattr(coverage_tracker, 'n_seen', None)
-        if n_seen is not None and len(n_seen) >= n_real:
-            unseen = np.asarray(n_seen[:n_real]) <= 0
+        if n_seen is not None:
+            unseen = np.asarray(n_seen)[home] <= 0
             if unseen.any() and not unseen.all():
                 weights[unseen] *= float(unseen_boost)
 
@@ -290,6 +307,8 @@ def downsample_batch_to_point_budget(data, max_points, device):
         data.y = data.y[indices]
     if hasattr(data, 'edge_scores') and data.edge_scores is not None:
         data.edge_scores = data.edge_scores[indices]
+    if getattr(data, 'core', None) is not None:
+        data.core = data.core[indices]
     if hasattr(data, 'x') and data.x is not None:
         data.x = data.x[indices]
     # Renumber batch to consecutive 0, 1, 2, ...
@@ -378,18 +397,24 @@ def run_validation_pass(model, test_loader, device, mode_name, augmentation_mode
                 _set_batch_voxel_size(data, args)
                 model_output = model(data)
 
-                outputs = model_output
+                # Score core points only; margin points are context for the network.
+                core_mask = _core_mask(data)
+                if core_mask is not None and not bool(core_mask.any()):
+                    continue
+                outputs, y_all, edge_all, pos_all, batch_all = _select_core(
+                    core_mask, model_output, data.y, getattr(data, 'edge_scores', None),
+                    getattr(data, 'pos', None), data.batch)
 
-                test_tracker.update(torch.tensor(0.0), outputs, data.y,
-                                   edge_scores=getattr(data, 'edge_scores', None),
-                                   pos=getattr(data, 'pos', None))
+                test_tracker.update(torch.tensor(0.0), outputs, y_all,
+                                   edge_scores=edge_all,
+                                   pos=pos_all)
 
                 # Accumulate per-group predictions using batch + group_idx
                 if track_groups and group_list is not None and hasattr(data, 'group_idx') and data.group_idx is not None:
                     probs = torch.sigmoid(outputs)
                     y_pred = (probs >= 0.5).int().cpu().numpy()
-                    y_true = (data.y >= 0.5).int().cpu().numpy()
-                    batch_idx = data.batch.cpu().numpy()
+                    y_true = (y_all >= 0.5).int().cpu().numpy()
+                    batch_idx = batch_all.cpu().numpy()
                     group_ids = data.group_idx.view(-1).cpu().numpy()
                     for sample_i, gid in enumerate(group_ids):
                         gname = group_list[gid]
@@ -495,8 +520,12 @@ def print_focus_site_eval(model, test_dataset, device, args, epoch, prefixes=('d
                     data = data.to(device)
                     _set_batch_voxel_size(data, args)
                     outputs = model(data)
+                    core_mask = _core_mask(data)
+                    if core_mask is not None and not bool(core_mask.any()):
+                        continue
+                    outputs, y_all = _select_core(core_mask, outputs, data.y)
                     probs = torch.sigmoid(outputs)
-                    y_true_parts.append((data.y >= 0.5).int().detach().cpu().numpy())
+                    y_true_parts.append((y_all >= 0.5).int().detach().cpu().numpy())
                     y_pred_parts.append((probs >= 0.5).int().detach().cpu().numpy())
 
             if not y_true_parts:
@@ -550,21 +579,24 @@ def compute_refl_dominance_diagnostic(model, test_loader, device, args):
         data = data.to(device)
         _set_batch_voxel_size(data, args)
         data.reflectance.requires_grad_(True)
+        core_mask = _core_mask(data)
         with torch.enable_grad():
             out = model(data)
-            out.sum().backward()
+            out_c = _select_core(core_mask, out)[0]
+            out_c.sum().backward()
         if data.reflectance.grad is not None:
             grad_abs = data.reflectance.grad.detach().abs()
-            result["all"] = float(grad_abs.mean().detach().cpu().item())
-
             edge_scores = getattr(data, "edge_scores", None)
-            if edge_scores is not None and edge_scores.numel() == grad_abs.numel():
-                edge_mask = edge_scores > 0.5
+            grad_c, edge_c, y_c = _select_core(core_mask, grad_abs, edge_scores, data.y)
+            result["all"] = float(grad_c.mean().detach().cpu().item())
+
+            if edge_c is not None and edge_c.numel() == grad_c.numel():
+                edge_mask = edge_c > 0.5
                 pure_mask = ~edge_mask
-                wood_mask = data.y >= 0.5
-                result["edge"] = _masked_mean(grad_abs, edge_mask)
-                result["pure"] = _masked_mean(grad_abs, pure_mask)
-                result["edge_wood"] = _masked_mean(grad_abs, edge_mask & wood_mask)
+                wood_mask = y_c >= 0.5
+                result["edge"] = _masked_mean(grad_c, edge_mask)
+                result["pure"] = _masked_mean(grad_c, pure_mask)
+                result["edge_wood"] = _masked_mean(grad_c, edge_mask & wood_mask)
                 if np.isfinite(result["edge"]) and np.isfinite(result["pure"]) and result["pure"] > 0:
                     result["edge_ratio"] = result["edge"] / result["pure"]
     except Exception:
@@ -728,52 +760,29 @@ def _eval_metrics(classified_with_refl, classified_no_refl, gt_xyz_label, collec
         return {}
 
 
-def run_eval_visualization(model, args, device, epoch, save_outputs: bool = True):
-    """Run inference on eval voxels and aggregate to the deployment grid.
+def run_eval_visualization(model, args, device, epoch, save_outputs: bool = True, eval_dataset=None):
+    """Run inference on the eval plots and aggregate to the deployment grid.
 
-    By default this saves PLY outputs for inspection. Pass save_outputs=False to
-    keep the eval pass metrics-only.
+    Every cube is run through the model, but only core points are kept, so each
+    point gets exactly one answer. By default this saves PLY outputs for inspection.
+    Pass save_outputs=False to keep the eval pass metrics-only.
+    eval_dataset: a PlotDataset of the eval plots (offset 0). Built here if None.
     """
     import re
 
-    eval_vxfile = getattr(args, 'eval_vxfile', None)
-    if not eval_vxfile or not os.path.isdir(eval_vxfile):
-        if epoch == 1 and getattr(args, 'eval', False):
-            print('[Eval] No eval voxels found; put a .ply in data/eval and run with --preprocess --eval first.')
-        return
-
-    # Group voxel payloads by source prefix. Preprocessing writes a single shard.pt containing
-    # entries whose `name` is `{source}_voxel_{counter}`; fall back to per-voxel .pt globs only
-    # when running in low-memory (disk_individual) mode.
-    source_entries = {}  # prefix -> list[dict entries] or list[file paths]
-    shard_path = os.path.join(eval_vxfile, 'shard.pt')
-    if os.path.isfile(shard_path):
-        try:
-            shard = torch.load(shard_path, map_location='cpu', weights_only=False)
-        except Exception as e:
-            print(f'[Eval] Failed to load shard {shard_path}: {e}')
-            return
-        for entry in shard:
-            name = entry.get('name', '') if isinstance(entry, dict) else ''
-            m = re.match(r'(.+)_voxel_\d+$', name)
-            prefix = m.group(1) if m else '_default_'
-            source_entries.setdefault(prefix, []).append(entry)
-    else:
-        all_keys = glob.glob(os.path.join(eval_vxfile, '*.pt'))
-        if not all_keys:
+    if eval_dataset is None:
+        eval_files = getattr(args, 'eval_files', None)
+        if not eval_files:
             if epoch == 1 and getattr(args, 'eval', False):
-                print('[Eval] Eval voxel folder is empty; put a .ply in data/eval and run with --preprocess --eval first.')
+                print('[Eval] No eval plots; put a .ply in data/eval and run with --eval.')
             return
-        for key in all_keys:
-            basename = os.path.basename(key)
-            m = re.match(r'(.+)_voxel_\d+\.pt$', basename)
-            prefix = m.group(1) if m else '_default_'
-            source_entries.setdefault(prefix, []).append(key)
+        eval_dataset = PlotDataset(eval_files, mode='eval', max_pts=args.max_pts, device=device,
+                                   spacing=getattr(args, 'spacing', 0.02), verbose=False)
 
-    if not source_entries:
+    if len(eval_dataset.keys) == 0:
         return
 
-    vis_dir = os.path.join(os.path.dirname(eval_vxfile), 'visualisations')
+    vis_dir = os.path.join(args.eval_dir, 'visualisations')
     if save_outputs:
         os.makedirs(vis_dir, exist_ok=True)
     n_saved = 0
@@ -856,79 +865,42 @@ def run_eval_visualization(model, args, device, epoch, save_outputs: bool = True
 
     combined = []  # (classified_arr, prefix) for side-by-side export
 
-    for prefix, entries_or_keys in sorted(source_entries.items()):
-        class EvalArgs:
-            pass
-        eval_args = EvalArgs()
-        eval_args.batch_size = getattr(args, 'batch_size', 4)
-        eval_args.max_pts = getattr(args, 'max_pts', 16384)
-        eval_args.grid_size = [float(grid_size_model)]
-        eval_args.max_points_per_batch = getattr(args, 'max_points_per_batch', 50000)
-        eval_args.verbose = False
-        eval_args.wdir = args.wdir
-        eval_args.model = args.model
-        eval_args.vxfile = eval_vxfile
-        if entries_or_keys and isinstance(entries_or_keys[0], dict):
-            eval_args.in_memory = True
-            eval_args.inference_voxels = entries_or_keys
-        else:
-            eval_args.in_memory = False
-            eval_args.eval_file_pattern = f'{prefix}_voxel_*.pt' if prefix != '_default_' else 'voxel_*.pt'
+    # One pass over every cube: run the model, keep core points, group them by plot.
+    per_plot = {}  # stem -> {'cls': [arrays], 'gt': [arrays]}
+    eval_loader = DataLoader(eval_dataset, batch_size=2, shuffle=False, num_workers=0,
+                             collate_fn=_fixed_batch_collate)
+    model.eval()
+    first_cube = 0
+    with torch.no_grad():
+        for batch in eval_loader:
+            n_samples = int(batch.batch.max().item()) + 1
+            batch_ids = batch.batch.cpu().numpy()
+            batch = batch.to(device)
+            _set_batch_voxel_size(batch, args)
+            with torch.amp.autocast('cuda', enabled=device.type == 'cuda'):
+                outputs = model(batch)
+                outputs = torch.nan_to_num(outputs)
+                probs = torch.sigmoid(outputs).float()
+            probs_np = probs.cpu().numpy().ravel()
+            for b in range(n_samples):
+                cube = first_cube + b
+                raw = eval_dataset._load_by_index(cube)[0].numpy()  # same point order as the model input
+                cur = probs_np[batch_ids == b]
+                if len(cur) != len(raw):
+                    raise RuntimeError(f"eval cube {cube}: {len(cur)} predictions for {len(raw)} points")
+                core = raw[:, 5] > 0.5
+                stem = eval_dataset.keys[cube].split('_voxel_')[0]
+                entry = per_plot.setdefault(stem, {'cls': [], 'gt': []})
+                entry['cls'].append(np.column_stack((raw[core, :3], cur[core], raw[core, 3])))
+                entry['gt'].append(np.column_stack((raw[core, :3], raw[core, 4])))
+            first_cube += n_samples
+            del batch, outputs, probs
 
-        eval_loader, _ = create_inference_loader(eval_args, device)
-        model.eval()
-        output_list = []  # (N, 5) per batch element: x, y, z, prob, reflectance
-
-        with torch.no_grad():
-            for data in eval_loader:
-                data = data.to(device, non_blocking=True)
-                data.voxel_size = torch.tensor([float(grid_size_model)], dtype=torch.float32, device=data.pos.device)
-                batch_ids = data.batch.cpu()
-                pos = data.pos.cpu()
-                refl = data.reflectance.cpu() if hasattr(data, 'reflectance') else None
-                local_shift = data.local_shift.cpu()
-
-                with torch.amp.autocast('cuda', enabled=device.type == 'cuda'):
-                    outputs = model(data)
-                    outputs = torch.nan_to_num(outputs)
-                    probs = torch.sigmoid(outputs).float()
-                probs_np = probs.cpu().numpy().ravel()
-                batch_counts = torch.bincount(batch_ids)
-                splits = torch.cumsum(batch_counts, dim=0).numpy()
-                starts = np.concatenate(([0], splits[:-1]))
-                for b, (s, e) in enumerate(zip(starts, splits)):
-                    shift = local_shift[3 * b : 3 * b + 3]
-                    pos_global = (pos[s:e] + shift).numpy()
-                    refl_col = refl[s:e].numpy() if refl is not None else np.zeros(int(e - s), dtype=np.float32)
-                    output_list.append(np.column_stack((pos_global, probs_np[s:e], refl_col)))
-                del data, outputs, probs
-
-        if not output_list:
+    for prefix in sorted(per_plot):
+        classified = np.vstack(per_plot[prefix]['cls'])
+        gt_all = np.vstack(per_plot[prefix]['gt'])
+        if len(classified) == 0:
             continue
-
-        classified = np.vstack(output_list)
-        del output_list
-
-        # GT labels from the voxel payloads (column 4): inference loader strips them.
-        payloads = []
-        if isinstance(entries_or_keys[0], dict):
-            payloads = [entry.get('point_cloud') if isinstance(entry, dict) else entry for entry in entries_or_keys]
-        else:
-            for key in entries_or_keys:
-                try:
-                    raw = torch.load(key, map_location='cpu', weights_only=True)
-                except Exception:
-                    raw = torch.load(key, map_location='cpu', weights_only=False)
-                payloads.append(raw.get('point_cloud') if isinstance(raw, dict) else raw)
-        gt_points = []
-        for pc in payloads:
-            if isinstance(pc, torch.Tensor):
-                pc = pc.numpy()
-            elif not isinstance(pc, np.ndarray):
-                pc = np.array(pc)
-            if hasattr(pc, 'shape') and pc.ndim >= 2 and pc.shape[1] >= 5:
-                gt_points.append(pc[:, [0, 1, 2, 4]])
-        gt_all = np.vstack(gt_points) if gt_points else None
 
         # No-refl pass is temporarily disabled; pass refl twice so _eval_metrics keeps working.
         eval_m = _eval_metrics(
@@ -939,7 +911,7 @@ def run_eval_visualization(model, args, device, epoch, save_outputs: bool = True
             any_wood_threshold=any_wood_threshold,
         )
         if eval_m:
-            tag = prefix if prefix != '_default_' else 'eval'
+            tag = prefix
             print(
                 f'[Eval {tag}] E{epoch} | '
                 f'BAc={eval_m.get("balanced_accuracy", 0.0):.4f} '
@@ -957,11 +929,7 @@ def run_eval_visualization(model, args, device, epoch, save_outputs: bool = True
                 pass
 
         if save_outputs:
-            out_path = (
-                os.path.join(vis_dir, 'eval_latest.ply')
-                if prefix == '_default_'
-                else os.path.join(vis_dir, f'{prefix}_eval.ply')
-            )
+            out_path = os.path.join(vis_dir, f'{prefix}_eval.ply')
             aggregate_and_save(classified, out_path, gt_arr=gt_all)
         combined.append((classified, prefix, gt_all))
         n_saved += 1
@@ -1085,7 +1053,8 @@ def SemanticTraining(args):
     print(f'{"-"*60}')
     print(f'{"="*60}\n')
 
-    train_loader, train_dataset = create_train_loader(args, device)
+    train_dataset = create_train_dataset(args, device)
+    train_loader = make_train_loader(args, train_dataset)
 
     # Write 10 PointCutMix sample PLYs for visualization when --pointcutmix is on
     if getattr(args, 'pointcutmix', False):
@@ -1111,35 +1080,17 @@ def SemanticTraining(args):
 
     test_dataset = None
     focus_dataset = None
+    eval_dataset = None
     if args.test:
         test_loader, test_dataset = create_test_loader(args, device)
-        eval_vxfile = getattr(args, 'eval_vxfile', None)
-        if eval_vxfile and os.path.isdir(eval_vxfile):
-            focus_dataset = TrainingDataset(
-                voxels=eval_vxfile,
-                augmentation=False,
-                mode='test',
-                max_pts=args.max_pts,
-                device=device,
-                denoise=getattr(args, 'denoise', False),
-                denoise_k=getattr(args, 'denoise_k', 16),
-                denoise_std=getattr(args, 'denoise_std', 1.0),
-                pointcutmix=False,
-            )
+        if getattr(args, 'eval', False):
+            eval_dataset = PlotDataset(args.eval_files, mode='eval', max_pts=args.max_pts, device=device,
+                                       spacing=args.spacing)
+            focus_dataset = eval_dataset
         else:
-            # Build focus dataset from same test voxels but without FOCUS_ONLY exclusions,
-            # so fin04-hard shards are available for focus eval but not in val/adaptive sampling.
-            focus_dataset = TrainingDataset(
-                voxels=args.tefile,
-                augmentation=False,
-                mode='test',
-                max_pts=args.max_pts,
-                device=device,
-                denoise=getattr(args, 'denoise', False),
-                denoise_k=getattr(args, 'denoise_k', 16),
-                denoise_std=getattr(args, 'denoise_std', 1.0),
-                pointcutmix=False,
-            )
+            # Focus eval uses the test plots without the FOCUS_ONLY exclusion, so fin04-hard is included.
+            focus_dataset = PlotDataset(args.test_files, mode='test', max_pts=args.max_pts, device=device,
+                                        spacing=args.spacing)
 
     # Cyclical Focal Loss: gamma cycles 0 → gamma_max → 0 over training
     # Early: gamma=0 (pure BCE, strong gradients for learning)
@@ -1182,7 +1133,7 @@ def SemanticTraining(args):
             groups_seen = getattr(test_dataset, 'group_list', [])
             print(
                 "Adaptive group sampling requested but validation has no usable groups "
-                f"({groups_seen}); disabled. Rerun --preprocess so shard names keep source prefixes."
+                f"({groups_seen}); disabled. Check the plot file names (the first letters are the group)."
             )
         else:
             print(
@@ -1204,12 +1155,9 @@ def SemanticTraining(args):
             per_voxel_on = False
             print("Per-voxel difficulty requested but sampler has no set_weights; disabled.")
         else:
-            prior = np.asarray(
-                getattr(train_dataset, 'edge_fractions', np.zeros(len(train_dataset.keys))),
-                dtype=np.float64,
-            )
+            # One tracker entry per home cell; prior = mean edge fraction of its cubes.
             voxel_tracker = VoxelDifficultyTracker(
-                n_real=len(train_dataset.keys), prior=prior, alpha_ema=voxel_ema_alpha,
+                n_real=train_dataset.n_home, prior=train_dataset.home_prior, alpha_ema=voxel_ema_alpha,
             )
             print(
                 f"Per-voxel difficulty ON | alpha={per_voxel_alpha} | "
@@ -1326,6 +1274,10 @@ def SemanticTraining(args):
         model.train()
         print(f"\n{'='*100}\nEPOCH {epoch}\n{'='*100}")
 
+        # New random cut of every plot for this epoch, then a new sampler and loader for it.
+        train_dataset.recut()
+        train_loader = make_train_loader(args, train_dataset)
+
         criterion.set_epoch(epoch, args.num_epochs)
         if refl_fp_criterion is not None:
             refl_fp_criterion.set_epoch(epoch, args.num_epochs)
@@ -1367,8 +1319,9 @@ def SemanticTraining(args):
         # compress/copy for consistently-hard voxels. Only after EMA warmup — during
         # warmup the tracker is just the edge_fraction prior, not meaningful loss signal.
         if per_voxel_on and voxel_tracker is not None and epoch > per_voxel_warmup:
-            _diff_raw = voxel_tracker.normalised_weights()  # [0, 2] centred at 1.0
-            train_dataset.difficulty_scores = np.clip(_diff_raw - 1.0, 0.0, 1.0)  # [0,1]; 0=avg/easy
+            _diff_raw = voxel_tracker.normalised_weights()  # [0, 2] centred at 1.0, per home cell
+            _diff_cube = _diff_raw[np.asarray(train_dataset.home, dtype=np.int64)]  # per training cube
+            train_dataset.difficulty_scores = np.clip(_diff_cube - 1.0, 0.0, 1.0)  # [0,1]; 0=avg/easy
 
         refl_str = f" | ReflFP: {refl_fp_criterion.ramp_factor:.3f}" if refl_fp_criterion is not None else ""
         boundary_str = f" | Boundary: {criterion.boundary_weight:.2f}x" if criterion.boundary_max > 0 else ""
@@ -1449,6 +1402,11 @@ def SemanticTraining(args):
                 
                 _set_batch_voxel_size(data, args)
 
+                # Batch with no core point: nothing to score, skip it.
+                core_mask = _core_mask(data)
+                if core_mask is not None and not bool(core_mask.any()):
+                    continue
+
                 with torch.autocast(device_type='cuda', dtype=amp_dtype, enabled=amp_enabled):
                     model_output = model(data)
 
@@ -1461,7 +1419,12 @@ def SemanticTraining(args):
                         accumulated_batches = 0
                         continue
 
-                    focal_loss_val = criterion(outputs, data.y.float(), edge_scores=getattr(data, 'edge_scores', None))
+                    # The network sees core and margin points; the loss and scores use core points only.
+                    out_c, y_c, edge_c, refl_c, batch_c = _select_core(
+                        core_mask, outputs, data.y.float(), getattr(data, 'edge_scores', None),
+                        getattr(data, 'reflectance', None), data.batch)
+
+                    focal_loss_val = criterion(out_c, y_c, edge_scores=edge_c)
                     loss = focal_loss_val
                     per_sample_tracking_loss = None
 
@@ -1469,10 +1432,10 @@ def SemanticTraining(args):
                         if per_sample_tracking_loss is None:
                             with torch.no_grad():
                                 per_sample_tracking_loss = _per_sample_boundary_weighted_bce(
-                                    outputs.detach(),
-                                    data.y.float(),
-                                    data.batch,
-                                    edge_scores=getattr(data, 'edge_scores', None),
+                                    out_c.detach(),
+                                    y_c,
+                                    batch_c,
+                                    edge_scores=edge_c,
                                 )
                         voxel_ids = getattr(data, 'voxel_idx', None)
                         if voxel_ids is not None:
@@ -1483,17 +1446,18 @@ def SemanticTraining(args):
                             )
 
                     refl_fp_val = 0.0
-                    if refl_fp_criterion is not None and getattr(data, 'reflectance', None) is not None:
-                        _rfp = refl_fp_criterion(outputs, data.y.float(), data.reflectance)
+                    if refl_fp_criterion is not None and refl_c is not None:
+                        _rfp = refl_fp_criterion(out_c, y_c, refl_c)
                         loss = loss + _rfp
                         refl_fp_val = float(_rfp.detach().item())
 
                     con_val = 0.0
                     if contrastive_criterion is not None and hasattr(model, 'last_proj'):
+                        feat_c = _select_core(core_mask, model.last_proj)[0]
                         con_loss = contrastive_criterion(
-                            model.last_proj,
-                            (data.y.float() >= 0.5),
-                            edge_scores=getattr(data, 'edge_scores', None),
+                            feat_c,
+                            (y_c >= 0.5),
+                            edge_scores=edge_c,
                         )
                         if torch.isfinite(con_loss):
                             loss = loss + con_loss
@@ -1527,8 +1491,8 @@ def SemanticTraining(args):
 
                     # Store values before clearing
                     loss_value = loss.item()
-                    train_tracker.update(loss_value * accumulation_steps, outputs, data.y, 
-                                        edge_scores=data.edge_scores, pos=None)  # No pos needed for training metrics
+                    train_tracker.update(loss_value * accumulation_steps, out_c, y_c,
+                                        edge_scores=edge_c, pos=None)  # core points only
 
                     del data, outputs, loss
 
@@ -1792,11 +1756,11 @@ def SemanticTraining(args):
         history_logger.log_epoch(epoch, optimizer.param_groups[0]["lr"], train_metrics, test_metrics)
         wandb_logger.log_epoch(epoch, optimizer.param_groups[0]["lr"], train_metrics, test_metrics, model_metrics=model_metrics)
 
-        if getattr(args, 'eval', False) and epoch % 10 == 0:
+        if getattr(args, 'eval', False) and epoch % getattr(args, 'eval_every', 10) == 0:
             if ema_model is not None:
                 ema_model.apply_shadow()
             if getattr(args, 'eval', False):
-                run_eval_visualization(model, args, device, epoch)
+                run_eval_visualization(model, args, device, epoch, eval_dataset=eval_dataset)
             if ema_model is not None:
                 ema_model.restore()
 
