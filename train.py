@@ -105,6 +105,13 @@ if __name__ == '__main__':
         args.radius = 2.5
         args.spread = False
         args.point_norm = True
+        # Reflectance steer, neighbour follow, looped sa2 (3 blocks x 4 loops for the full
+        # model) and the fine decoder step. Needs radius > 0 (set above).
+        args.steer = True
+        args.follow = True
+        args.loops = 4
+        args.sa2_blocks = 3
+        args.fine = True
         args.drop_prob = 0.0
         args.compressed_head = True
         args.compressed_head_dim = 128

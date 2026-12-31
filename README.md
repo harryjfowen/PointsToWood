@@ -90,9 +90,13 @@ Key options:
 --rotations 2                     rotations about z to average (alias --tta)
 --no-refl                         ignore reflectance
 --is-wood 0.5                     wood threshold on pwood
+--points-per-batch 0              points per network batch (0 = default)
+--num-procs -1                    CPU threads (-1 = all)
 ```
 
-Each plot is read in blocks and cut into 1 m cubes with a 16 cm margin, so a whole plot needs no tiling options. If a model file is a Git LFS placeholder, run `git lfs pull`.
+Each plot is read in blocks and cut into 1 m cubes with a 16 cm margin, so a whole plot needs no tiling options. Cutting, batching and the network run as a pipeline, and the end of each run prints the time per step and the points per second. If a model file is a Git LFS placeholder, run `git lfs pull`.
+
+LAS and LAZ input: reflectance comes from an extra dimension whose name contains `refl`, or else from `intensity` (an all-zero intensity counts as no reflectance). Other dimensions, such as `classification`, are kept in the output, which is always a PLY. If a plot has no reflectance, predict.py says that the result is based on shape alone.
 
 ---
 
@@ -135,6 +139,8 @@ python distill.py --region fin --preprocess --teacher-model h4mcc-eu.pth
 A 3-stage encoder-decoder with a custom anisotropic convolution operator. LiDAR reflectance acts as a spatial modulator — weighting geometric neighbour contributions based on material properties rather than being treated as a flat input feature. The model falls back to geometry alone when reflectance is absent.
 
 New models use fixed-radius neighbourhoods (KPConv-style): each stage takes up to 32 points within a radius of 2.5 cell sizes, with true distances and the number of points found, and `point_norm` normalises each point on its own, so predictions do not depend on which other cubes share a batch. Checkpoints store these settings; checkpoints without them run the original k-NN network unchanged. Two further settings exist but are off: `spread` (neighbours picked evenly over the radius) and `drop_prob` (random point dropping in training).
+
+Four switchable parts sit on top of the radius mode. They are on by default in `train.py` and off for checkpoints without them. `steer` lets reflectance steer the gathering: three learned strengths (bright, even, dim) weight each neighbour, and a 23-value summary of brightness-weighted direction tensors replaces the old contrast tensors. `follow` uses those bright-direction tensors to weight the neighbour mixing, so mixing follows bright chains; it needs `steer`. `loops` runs the middle stage's block list several times with weights shared across loops, each loop with its own learned offset. `fine` gives the last decoder step a small per-point feature (offset from the focal point, reflectance and its difference), so points in one 3.2 cm cell can get different answers. Each part raises an error if used without radius mode.
 
 Supervision uses a multi-scale contrastive boundary loss at every encoder stage and a cyclical focal loss schedule (0 → peak → 0 over training) to stabilise early gradients while focusing on hard boundary points mid-training. Decoder unpooling uses encoder cluster indices rather than k-NN interpolation.
 

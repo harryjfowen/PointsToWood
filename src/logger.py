@@ -548,6 +548,10 @@ class ModelManager:
             'radius',
             'spread',
             'point_norm',
+            'steer',
+            'follow',
+            'loops',
+            'fine',
         ):
             if hasattr(self.model, key):
                 value = getattr(self.model, key)

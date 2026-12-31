@@ -142,6 +142,14 @@ def _infer_model_config(model_name, checkpoint, state_dict):
     spread = bool(saved_cfg.get('spread', False))
     point_norm = bool(saved_cfg.get('point_norm', False))
 
+    # New switches: read the saved config, else infer from the state dict (old checkpoints: all off).
+    steer = bool(saved_cfg.get('steer', any('steer_beta' in k for k in state_dict.keys())))
+    follow = bool(saved_cfg.get('follow', any('follow_gamma' in k for k in state_dict.keys())))
+    fine = bool(saved_cfg.get('fine', any(k.startswith('fine_mlp.') for k in state_dict.keys())))
+    loop_w = state_dict.get('sa2_module.loop_offset')
+    loops_default = int(loop_w.shape[0]) if isinstance(loop_w, torch.Tensor) and loop_w.ndim == 2 else 1
+    loops = int(saved_cfg.get('loops', loops_default))
+
     return {
         'model_family': model_family,
         'c_base': c_base,
@@ -161,6 +169,10 @@ def _infer_model_config(model_name, checkpoint, state_dict):
         'radius': radius,
         'spread': spread,
         'point_norm': point_norm,
+        'steer': steer,
+        'follow': follow,
+        'loops': loops,
+        'fine': fine,
     }
 
 
@@ -222,6 +234,11 @@ def load_inference_model(args, device=None):
             radius=inferred['radius'],
             spread=inferred['spread'],
             point_norm=inferred['point_norm'],
+            steer=inferred['steer'],
+            follow=inferred['follow'],
+            loops=inferred['loops'],
+            fine=inferred['fine'],
+            sa2_blocks=inferred['sa2_blocks'],
         ).to(device)
         model_label = "EU/Global"
     else:
@@ -245,6 +262,10 @@ def load_inference_model(args, device=None):
             radius=inferred['radius'],
             spread=inferred['spread'],
             point_norm=inferred['point_norm'],
+            steer=inferred['steer'],
+            follow=inferred['follow'],
+            loops=inferred['loops'],
+            fine=inferred['fine'],
         ).to(device)
         model_label = "Biome"
 

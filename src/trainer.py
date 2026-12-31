@@ -1014,17 +1014,28 @@ def SemanticTraining(args):
     density_opts = dict(radius=float(getattr(args, 'radius', 0.0)),
                         spread=bool(getattr(args, 'spread', False)),
                         point_norm=bool(getattr(args, 'point_norm', False)))
+    # Reflectance steer, neighbour follow, looped sa2, fine decoder step (radius mode only).
+    new_opts = dict(steer=bool(getattr(args, 'steer', False)),
+                    follow=bool(getattr(args, 'follow', False)),
+                    loops=int(getattr(args, 'loops', 1)),
+                    fine=bool(getattr(args, 'fine', False)))
+    from src.model import check_new_switches
+    check_new_switches(density_opts['radius'], new_opts['steer'], new_opts['follow'], new_opts['loops'],
+                       new_opts['fine'], spatial_mix_lite)
+    full_opts = dict(density_opts, **new_opts, sa2_blocks=getattr(args, 'sa2_blocks', None))
     lr = getattr(args, 'lr', 1e-3)
     if 'eu' in args.model.lower() or 'global' in args.model.lower():
         from src.model import NetFull as Net
-        model = Net(num_classes=1, C=128, num_kernel_points=num_kernel_points, learnable_kernels=learnable_kernels, drop_path_rate=drop_path_rate, spatial_mix_lite=spatial_mix_lite, memory_efficient_conv=memory_efficient_conv, sparse_max=sparse_max, compressed_head=compressed_head, compressed_head_dim=compressed_head_dim, k_neighbors=k_neighbors, **density_opts).to(device)
+        model = Net(num_classes=1, C=128, num_kernel_points=num_kernel_points, learnable_kernels=learnable_kernels, drop_path_rate=drop_path_rate, spatial_mix_lite=spatial_mix_lite, memory_efficient_conv=memory_efficient_conv, sparse_max=sparse_max, compressed_head=compressed_head, compressed_head_dim=compressed_head_dim, k_neighbors=k_neighbors, **full_opts).to(device)
         weight_decay = 1e-2
     else:
         from src.model import NetLight as Net
-        model = Net(num_classes=1, C=16, num_kernel_points=num_kernel_points, learnable_kernels=True, drop_path_rate=drop_path_rate, spatial_mix_lite=spatial_mix_lite, memory_efficient_conv=memory_efficient_conv, sparse_max=sparse_max, compressed_head=compressed_head, compressed_head_dim=compressed_head_dim, k_neighbors=k_neighbors, **density_opts).to(device)
+        model = Net(num_classes=1, C=16, num_kernel_points=num_kernel_points, learnable_kernels=True, drop_path_rate=drop_path_rate, spatial_mix_lite=spatial_mix_lite, memory_efficient_conv=memory_efficient_conv, sparse_max=sparse_max, compressed_head=compressed_head, compressed_head_dim=compressed_head_dim, k_neighbors=k_neighbors, **density_opts, **new_opts).to(device)
         weight_decay = 1e-2
     if density_opts['radius'] > 0:
         print(f"Density: radius {density_opts['radius']} cells, spread={density_opts['spread']}, point_norm={density_opts['point_norm']}")
+    if new_opts['steer'] or new_opts['follow'] or new_opts['fine'] or new_opts['loops'] > 1:
+        print(f"Steer={new_opts['steer']} follow={new_opts['follow']} loops={new_opts['loops']} fine={new_opts['fine']}")
     if spatial_mix_lite:
         print("SpatialMix-lite enabled (SA2 residual blocks)")
     if memory_efficient_conv:
@@ -1208,7 +1219,8 @@ def SemanticTraining(args):
     for name, param in model.named_parameters():
         if not param.requires_grad:
             continue
-        if "bn" in name or "norm" in name or "bias" in name:
+        # Steer strengths and follow gamma: no weight decay (see the steer/follow notes in the README).
+        if "bn" in name or "norm" in name or "bias" in name or "steer_beta" in name or "follow_gamma" in name:
             no_decay_params.append(param)
         else:
             decay_params.append(param)

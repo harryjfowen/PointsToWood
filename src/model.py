@@ -6,6 +6,7 @@ from torch.nn import Sequential as Seq, Linear as Lin
 from src.AnisotropicConv import AnisotropicConv
 from torch_geometric.nn.pool.consecutive import consecutive_cluster
 from torch_scatter import scatter_add, scatter_max, scatter_min
+from torch_geometric.utils import softmax as segment_softmax
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
@@ -245,9 +246,41 @@ class DropPathPack(nn.Module):
         return x * mask
 
 
+def check_new_switches(radius, steer, follow, loops, fine, spatial_mix_lite):
+    """Raise a clear error for switch combinations that do not make sense."""
+    if loops < 1:
+        raise ValueError(f'loops must be >= 1, got {loops}')
+    if radius <= 0 and (steer or follow or loops > 1 or fine):
+        raise ValueError('steer, follow, loops > 1 and fine need radius mode (radius > 0)')
+    if follow and not steer:
+        raise ValueError('follow needs steer (it uses the bright-direction tensor M_bright)')
+    if follow and not spatial_mix_lite:
+        raise ValueError('follow changes the neighbour mixing, so it needs spatial_mix_lite')
+
+
+def fine_point_features(mlp, pos, refl, focal_pos, focal_refl, cell):
+    """Per-point feature for the fine decoder step.
+
+    Input per point: offset from its focal point / cell (3), length of that offset (1),
+    own reflectance (1), own reflectance minus the focal reflectance (1).
+    """
+    off = (pos[:, :3] - focal_pos[:, :3]) / cell
+    length = off.norm(dim=1, keepdim=True)
+    own = refl.to(off.dtype).unsqueeze(1)
+    diff = own - focal_refl.to(off.dtype).unsqueeze(1)
+    return mlp(torch.cat([off, length, own, diff], dim=1))
+
+
+def make_fine_mlp(out_channels=32):
+    return Seq(
+        Lin(6, out_channels), nn.LayerNorm(out_channels), nn.LeakyReLU(inplace=False),
+        Lin(out_channels, out_channels), nn.LayerNorm(out_channels), nn.LeakyReLU(inplace=False),
+    )
+
+
 class InvertedBottleneck(nn.Module):
     """Inverted bottleneck block with pre-norm and GroupNorm (batch-size invariant)."""
-    def __init__(self, in_channels: int, out_channels: int, expansion_factor: int = 4, drop_prob: float = 0.0, num_groups: int = 4, layer_scale_init: float = 0.1, spatial_mixing: bool = False, spatial_mix_init: float = 0.10, point_norm: bool = False, drop_isolated: bool = False):
+    def __init__(self, in_channels: int, out_channels: int, expansion_factor: int = 4, drop_prob: float = 0.0, num_groups: int = 4, layer_scale_init: float = 0.1, spatial_mixing: bool = False, spatial_mix_init: float = 0.10, point_norm: bool = False, drop_isolated: bool = False, follow: bool = False):
         super().__init__()
 
         expanded = in_channels * expansion_factor
@@ -268,22 +301,40 @@ class InvertedBottleneck(nn.Module):
         if self.spatial_mixing:
             self.spatial_mix_norm = GroupNorm1d(num_groups=num_groups, num_channels=in_channels)
             self.spatial_mix_scale = nn.Parameter(torch.ones(in_channels) * float(spatial_mix_init))
+        # follow: first channel half weighted by the M_bright alignment, second half by M_dim.
+        # One learned gamma per half, both start at 4, no weight decay.
+        self.follow = bool(follow) and self.spatial_mixing
+        if self.follow:
+            self.follow_gamma = nn.Parameter(torch.full((2,), 4.0))
 
         self.drop_path = DropPathPack(drop_prob=drop_prob)
         # LayerScale: stabilize optimization by softly gating residual branch at init.
         self.layer_scale = nn.Parameter(torch.ones(out_channels) * float(layer_scale_init)) if layer_scale_init > 0 else None
         self.activation = nn.LeakyReLU(inplace=True)
 
-    def _spatial_mix(self, x: torch.Tensor, edge_index: torch.Tensor) -> torch.Tensor:
+    def _spatial_mix(self, x: torch.Tensor, edge_index: torch.Tensor, edge_align: torch.Tensor = None) -> torch.Tensor:
+        """Neighbour mix. edge_align [E, 2]: per edge the bright and dim alignment (follow)."""
         if edge_index is None or edge_index.numel() == 0:
             return x
         src, dst = edge_index
         if src.numel() == 0:
             return x
-        nbr_sum = scatter_add(x[src], dst, dim=0, dim_size=x.size(0))
         deg_raw = scatter_add(torch.ones((src.size(0), 1), dtype=x.dtype, device=x.device), dst, dim=0, dim_size=x.size(0))
-        deg = deg_raw.clamp(min=1.0)
-        nbr_mean = nbr_sum / deg
+        if edge_align is not None and self.follow:
+            # follow: per half of the channels, softmax over each node's neighbours of
+            # gamma * (u M_i u + u M_j u), with M_bright for the first half and M_dim for the second.
+            n = x.size(0)
+            h = x.size(1) // 2
+            align = edge_align.to(x.dtype)
+            w_b = segment_softmax(self.follow_gamma[0] * align[:, 0], dst, num_nodes=n)
+            w_d = segment_softmax(self.follow_gamma[1] * align[:, 1], dst, num_nodes=n)
+            mean_b = scatter_add(w_b.unsqueeze(1) * x[src, :h], dst, dim=0, dim_size=n)
+            mean_d = scatter_add(w_d.unsqueeze(1) * x[src, h:], dst, dim=0, dim_size=n)
+            nbr_mean = torch.cat([mean_b, mean_d], dim=1)
+        else:
+            nbr_sum = scatter_add(x[src], dst, dim=0, dim_size=x.size(0))
+            deg = deg_raw.clamp(min=1.0)
+            nbr_mean = nbr_sum / deg
         delta = self.spatial_mix_norm(nbr_mean - x)
         delta = delta * self.spatial_mix_scale.unsqueeze(0)
         if self.drop_isolated:
@@ -292,10 +343,10 @@ class InvertedBottleneck(nn.Module):
             delta = delta * has_nbr
         return x + delta
 
-    def forward(self, x, batch: torch.Tensor = None, edge_index: torch.Tensor = None):
+    def forward(self, x, batch: torch.Tensor = None, edge_index: torch.Tensor = None, edge_align: torch.Tensor = None):
         if self.spatial_mixing and edge_index is not None:
             # Low-cost local extractor (reuse precomputed graph, no extra kernel attention).
-            x = self._spatial_mix(x, edge_index)
+            x = self._spatial_mix(x, edge_index, edge_align)
         x_conv = x.unsqueeze(0).transpose(1, 2)  # (1, C, N)
 
         if self.use_skip:
@@ -337,7 +388,10 @@ class SAModule(torch.nn.Module):
                  refl_pool: str = 'max',
                  radius: float = 0.0,
                  spread: bool = False,
-                 point_norm: bool = False):
+                 point_norm: bool = False,
+                 steer: bool = False,
+                 follow: bool = False,
+                 loops: int = 1):
         super(SAModule, self).__init__()
         self.resolution = resolution
         self.k = k
@@ -345,6 +399,9 @@ class SAModule(torch.nn.Module):
         self.radius = float(radius)
         self.spread = bool(spread)
         self.point_norm = bool(point_norm)
+        self.steer = bool(steer)
+        self.follow = bool(follow) and self.steer
+        self.loops = int(loops)
         self.spatial_mix_lite = bool(spatial_mix_lite)
         self.flash_dim = int(flash_dim)
         self.memory_efficient_conv = bool(memory_efficient_conv)
@@ -361,8 +418,9 @@ class SAModule(torch.nn.Module):
             NN_local = [NN[0], NN[1], c_geom]
         else:
             actual_flash = 0
-            # Legacy path: local_nn sees agg_feat + raw 11 flashlight channels concatenated.
-            NN_local = [NN[0] + (13 if self.radius > 0 else 11), NN[1], NN[-1]]
+            # Legacy path: local_nn sees agg_feat + raw flashlight channels concatenated.
+            flash_raw = 23 if self.steer else (13 if self.radius > 0 else 11)
+            NN_local = [NN[0] + flash_raw, NN[1], NN[-1]]
 
         self.conv = AnisotropicConv(
             local_nn=MLP(NN_local, num_groups=num_groups, conv_style=True),
@@ -374,12 +432,15 @@ class SAModule(torch.nn.Module):
             flashlight_out_dim=actual_flash,
             memory_efficient=self.memory_efficient_conv,
             real_dist=self.radius > 0,
+            steer=self.steer,
         )
+        # loops > 1: one learned offset per loop (zero at start), added to x before that loop.
+        self.loop_offset = nn.Parameter(torch.zeros(self.loops, NN[-1])) if self.loops > 1 else None
         # KPConvX-style global depth-linear schedule: block at global idx l gets (l+1)/total * rate
         drop_probs = [(block_offset + i + 1) / total_blocks * drop_path_rate for i in range(num_blocks)] if drop_path_rate > 0 else [0.0] * num_blocks
         self.residual_blocks = nn.ModuleList([
             InvertedBottleneck(NN[-1], NN[-1], drop_prob=p, num_groups=num_groups, spatial_mixing=self.spatial_mix_lite,
-                               point_norm=self.point_norm, drop_isolated=self.radius > 0)
+                               point_norm=self.point_norm, drop_isolated=self.radius > 0, follow=self.follow)
             for p in drop_probs
         ])
 
@@ -445,13 +506,14 @@ class SAModule(torch.nn.Module):
     def _forward_radius(self, x, pos, batch, reflectance, sf):
         """Fixed-radius neighbourhoods with real distances (KPConv-style).
 
-        1. knn with K = k (or 3k when spread), sorted by distance inside each coarse node.
+        1. knn with K = k (or 3k when spread or steer), sorted by distance inside each coarse node.
         2. Drop edges longer than R = radius * cell size (the nearest one is always kept).
         3. spread: keep k of the n_in left, evenly spaced over the sorted list.
+           steer: keep all n_in; the nearest k are marked for the feature gathering.
         4. Positions are divided by R, so the conv sees true lengths in units of R.
         """
         R = self.radius * self.resolution
-        K = 3 * self.k if self.spread else self.k
+        K = 3 * self.k if (self.spread or self.steer) else self.k
         cluster, pos_coarse, refl_coarse, batch_coarse = self.voxelsample(
             pos[:, :3], batch, self.resolution, reflectance=reflectance
         )
@@ -475,13 +537,18 @@ class SAModule(torch.nn.Module):
         row, col, dist, rank = row[keep], col[keep], dist[keep], rank[keep]
 
         n_in = torch.bincount(row, minlength=n_coarse)  # points left per node (at most K)
-        if self.spread:
+        gather = None
+        if self.steer:
+            # Summary uses all points within R; features are gathered from the nearest k only.
+            gather = rank < self.k
+        elif self.spread:
             n_e = n_in[row]
             # Position r is picked when r == floor(i * n / k) for some i in 0..k-1.
             i_first = (rank * self.k + n_e - 1) // n_e  # smallest i with i*n/k >= r
             picked = (i_first < self.k) & (i_first * n_e < (rank + 1) * self.k)
             sel = (n_e <= self.k) | picked
-            row, col, dist = row[sel], col[sel], dist[sel]
+            row, col, dist, rank = row[sel], col[sel], dist[sel], rank[sel]
+            gather = None
 
         edge_index = torch.stack([col, row], dim=0)
         density = torch.log1p(n_in.to(pos.dtype)) / math.log1p(K)
@@ -489,19 +556,47 @@ class SAModule(torch.nn.Module):
         pos_conv = torch.cat([pos[:, :3] / R, pos[:, 3:]], dim=-1)
         # Coarse node carries its density as column 4 (read in AnisotropicConv.message).
         pos_conv_coarse = torch.cat([pos_coarse / R, refl_coarse.unsqueeze(-1), density.unsqueeze(-1)], dim=-1)
-        x = self.conv(x, (pos_conv, pos_conv_coarse), edge_index)
+        mix_M = None
+        if self.steer:
+            x = self.conv(x, (pos_conv, pos_conv_coarse), edge_index, gather=gather)
+            mix_M = (self.conv.last_M_bright, self.conv.last_M_dim)  # [N_coarse, 3, 3] each, for follow
+            self.conv.last_M_bright = None
+            self.conv.last_M_dim = None
+        else:
+            x = self.conv(x, (pos_conv, pos_conv_coarse), edge_index)
 
         residual_edge_index = None
+        edge_align = None
         if self.spatial_mix_lite:
-            k_mix = min(8, self.k)
+            k_mix = min(16 if self.follow else 8, self.k)
             residual_edge_index = knn_graph(pos_coarse, k=k_mix, batch=batch_coarse, loop=False)
             d = torch.norm(pos_coarse[residual_edge_index[0]] - pos_coarse[residual_edge_index[1]], dim=1)
             residual_edge_index = residual_edge_index[:, d <= R]
+            if self.follow:
+                edge_align = self._follow_align(pos_coarse, residual_edge_index, mix_M[0], mix_M[1])
 
-        for block in self.residual_blocks:
-            x = block(x, batch_coarse, edge_index=residual_edge_index)
+        for loop in range(self.loops):
+            if self.loop_offset is not None:
+                x = x + self.loop_offset[loop].to(x.dtype).unsqueeze(0)
+            for block in self.residual_blocks:
+                x = block(x, batch_coarse, edge_index=residual_edge_index, edge_align=edge_align)
 
         return x, pos_coarse, batch_coarse, refl_coarse, sf, cluster
+
+    @staticmethod
+    def _follow_align(pos_coarse, edge_index, M_bright, M_dim):
+        """Per edge j -> i, for each tensor M: u^T M_i u + u^T M_j u, u the unit direction i to j.
+
+        Returns [E, 2]: column 0 for M_bright, column 1 for M_dim.
+        """
+        src, dst = edge_index
+        u = F.normalize(pos_coarse[src, :3] - pos_coarse[dst, :3], dim=1, eps=1e-6).unsqueeze(1)  # [E, 1, 3]
+        out = []
+        for M in (M_bright, M_dim):  # two tensors, not a loop over nodes or edges
+            a_i = torch.bmm(torch.bmm(u, M[dst]), u.transpose(1, 2)).view(-1)
+            a_j = torch.bmm(torch.bmm(u, M[src]), u.transpose(1, 2)).view(-1)
+            out.append(a_i + a_j)
+        return torch.stack(out, dim=1)
 
     def forward(self, x, pos, batch, reflectance, sf, voxel_size=None):
         """
@@ -653,12 +748,19 @@ class NetFull(torch.nn.Module):
     Mean XYZ centroid + max-refl representative at every voxelsampling stage.
     """
     def __init__(self, num_classes, C=256, num_kernel_points=(16, 16, 16), learnable_kernels=False, drop_path_rate=0.0, spatial_mix_lite: bool = False, use_gradient_checkpointing: bool = True, flash_dim: int = 32, memory_efficient_conv: bool = False, sparse_max: bool = True, compressed_head: bool = False, compressed_head_dim: int = 64, k_neighbors: int = 16,
-                 radius: float = 0.0, spread: bool = False, point_norm: bool = False):
+                 radius: float = 0.0, spread: bool = False, point_norm: bool = False,
+                 steer: bool = False, follow: bool = False, loops: int = 1, fine: bool = False,
+                 sa2_blocks: int = None):
         super(NetFull, self).__init__()
         # radius 0 = old kNN graph. radius > 0: fixed radius in units of each stage's cell size.
         self.radius = float(radius)
         self.spread = bool(spread)
         self.point_norm = bool(point_norm)
+        self.steer = bool(steer)
+        self.follow = bool(follow)
+        self.loops = int(loops)
+        self.fine = bool(fine)
+        check_new_switches(self.radius, self.steer, self.follow, self.loops, self.fine, spatial_mix_lite)
 
         self.use_gradient_checkpointing = use_gradient_checkpointing
         self.model_family = "full"
@@ -677,7 +779,7 @@ class NetFull(torch.nn.Module):
         # 6-12-2: SA1 learns geometric primitives, SA2 composes branch structures,
         # SA3 coarse context.
         self.sa1_blocks = 6
-        self.sa2_blocks = 12
+        self.sa2_blocks = 12 if sa2_blocks is None else int(sa2_blocks)  # distinct blocks, run `loops` times
         self.sa3_blocks = 2
 
         # Voxelsample resolution RATIOS (relative to voxel_size, for scale invariance)
@@ -688,36 +790,38 @@ class NetFull(torch.nn.Module):
 
         # Channel progression: C → 1.5C → 2C → 3C
         C1, C2, C3 = int(C * 1.5), C * 2, C * 3
-        sa_in = lambda c, k: (c + 4) * k
+        steer3 = 3 if self.steer else 0  # steer adds 3 reflectance channels to each gathering
+        sa_in = lambda c, k: (c + 4 + steer3) * k
 
-        total_sa_blocks = self.sa1_blocks + self.sa2_blocks + self.sa3_blocks  # 20
+        total_sa_blocks = self.sa1_blocks + self.sa2_blocks + self.sa3_blocks
+        sa_switch = dict(radius=self.radius, spread=self.spread, point_norm=self.point_norm,
+                         steer=self.steer, follow=self.follow)
         self.sa1_module = SAModule(0.032, self.k_neighbors, [sa_in(0, k1), C1 * 4, C1],
                                    num_blocks=self.sa1_blocks, num_kernel_points=k1, learnable_kernels=learnable_kernels,
                                    drop_path_rate=drop_path_rate, block_offset=0, total_blocks=total_sa_blocks,
                                    num_groups=16, spatial_mix_lite=spatial_mix_lite,
                                    flash_dim=self.flash_dim, memory_efficient_conv=self.memory_efficient_conv,
-                                   sparse_max=self.sparse_max, refl_pool='max',
-                                   radius=self.radius, spread=self.spread, point_norm=self.point_norm)
+                                   sparse_max=self.sparse_max, refl_pool='max', **sa_switch)
         self.sa2_module = SAModule(0.052, self.k_neighbors, [sa_in(C1, k2), C2 * 4, C2],
                                    num_blocks=self.sa2_blocks, num_kernel_points=k2, learnable_kernels=learnable_kernels,
                                    drop_path_rate=drop_path_rate, block_offset=self.sa1_blocks, total_blocks=total_sa_blocks,
                                    num_groups=16, spatial_mix_lite=spatial_mix_lite,
                                    flash_dim=self.flash_dim, memory_efficient_conv=self.memory_efficient_conv,
-                                   sparse_max=self.sparse_max, refl_pool='max',
-                                   radius=self.radius, spread=self.spread, point_norm=self.point_norm)
+                                   sparse_max=self.sparse_max, refl_pool='max', loops=self.loops, **sa_switch)
         k3_actual = k3
         self.sa3_module = SAModule(0.085, self.k_neighbors, [sa_in(C2, k3_actual), C3 * 4, C3],
                                    num_blocks=self.sa3_blocks, num_kernel_points=k3_actual, learnable_kernels=learnable_kernels,
                                    drop_path_rate=drop_path_rate, block_offset=self.sa1_blocks + self.sa2_blocks,
                                    total_blocks=total_sa_blocks, num_groups=16, spatial_mix_lite=spatial_mix_lite,
                                    flash_dim=self.flash_dim, memory_efficient_conv=self.memory_efficient_conv,
-                                   sparse_max=self.sparse_max, refl_pool='max',
-                                   radius=self.radius, spread=self.spread, point_norm=self.point_norm)
+                                   sparse_max=self.sparse_max, refl_pool='max', **sa_switch)
 
         # Grid unpooling (KPConvX-style) - no interpolation, sharp boundaries
+        # fine: fp1 also gets a 32-channel per-point feature (see fine_point_features).
+        self.fine_mlp = make_fine_mlp(32) if self.fine else None
         self.fp3_module = FPModule([C3 + C2, C3, C3], num_groups=16, point_norm="gn")
         self.fp2_module = FPModule([C3 + C1, C3, C3], num_groups=16, point_norm="gn")
-        self.fp1_module = FPModule([C3, C3, C3], num_groups=16, point_norm="gn", guided_fusion=False)
+        self.fp1_module = FPModule([C3 + (32 if self.fine else 0), C3, C3], num_groups=16, point_norm="gn", guided_fusion=False)
 
         self.seg_head = (
             CompressedSegHead(C3, num_classes, compress=self.compressed_head_dim)
@@ -750,6 +854,8 @@ class NetFull(torch.nn.Module):
         else:
             sa1_out = self.sa1_module(*sa0_out, voxel_size=voxel_size)
         x1, pos1, batch1, refl1, sf, cluster1 = sa1_out
+        fine_feat = fine_point_features(self.fine_mlp, data.pos, data.reflectance, pos1[cluster1], refl1[cluster1],
+                                        self.sa1_module.resolution) if self.fine else None
 
         if self.use_gradient_checkpointing and self.training:
             sa2_out = checkpoint(self.sa2_module, x1, pos1, batch1, refl1, sf, voxel_size=voxel_size, use_reentrant=False)
@@ -775,7 +881,7 @@ class NetFull(torch.nn.Module):
         # Decoder: grid unpooling using cluster indices (no knn interpolation)
         x, batch = self.fp3_module(x3, batch3, x2, batch2, cluster3)
         x, batch = self.fp2_module(x, batch, x1, batch1, cluster2)
-        x, batch = self.fp1_module(x, batch, None, sa0_out[2], cluster1)
+        x, batch = self.fp1_module(x, batch, fine_feat, sa0_out[2], cluster1)
 
         if self.training:
             self.last_features = x
@@ -814,12 +920,18 @@ class NetLight(torch.nn.Module):
                  sparse_max: bool = True,
                  compressed_head: bool = False,
                  compressed_head_dim: int = 64,
-                 radius: float = 0.0, spread: bool = False, point_norm: bool = False):
+                 radius: float = 0.0, spread: bool = False, point_norm: bool = False,
+                 steer: bool = False, follow: bool = False, loops: int = 1, fine: bool = False):
         super(NetLight, self).__init__()
         # radius 0 = old kNN graph. radius > 0: fixed radius in units of each stage's cell size.
         self.radius = float(radius)
         self.spread = bool(spread)
         self.point_norm = bool(point_norm)
+        self.steer = bool(steer)
+        self.follow = bool(follow)
+        self.loops = int(loops)
+        self.fine = bool(fine)
+        check_new_switches(self.radius, self.steer, self.follow, self.loops, self.fine, spatial_mix_lite)
         self.model_family = "light"
         self.c_base = int(C)
         self.k_neighbors = int(k_neighbors)
@@ -844,9 +956,12 @@ class NetLight(torch.nn.Module):
 
         # Channel progression: C → 1.5C → 2C → 3C (same ratios as NetFull)
         C1, C2, C3 = int(C * 1.5), C * 2, C * 3
-        sa_in = lambda c, k: (c + 4) * k
+        steer3 = 3 if self.steer else 0  # steer adds 3 reflectance channels to each gathering
+        sa_in = lambda c, k: (c + 4 + steer3) * k
 
         total_sa_blocks = sa1_blocks + sa2_blocks + sa3_blocks
+        sa_switch = dict(radius=self.radius, spread=self.spread, point_norm=self.point_norm,
+                         steer=self.steer, follow=self.follow)
         self.sa1_module = SAModule(0.032, self.k_neighbors, [sa_in(0, k1), C1 * 4, C1],
                                    num_blocks=sa1_blocks, num_kernel_points=k1, learnable_kernels=learnable_kernels,
                                    drop_path_rate=drop_path_rate, block_offset=0, total_blocks=total_sa_blocks,
@@ -855,8 +970,7 @@ class NetLight(torch.nn.Module):
                                    flash_dim=self.flash_dim,
                                    memory_efficient_conv=self.memory_efficient_conv,
                                    sparse_max=self.sparse_max,
-                                   refl_pool='max',
-                                   radius=self.radius, spread=self.spread, point_norm=self.point_norm)
+                                   refl_pool='max', **sa_switch)
         self.sa2_module = SAModule(0.052, self.k_neighbors, [sa_in(C1, k2), C2 * 4, C2],
                                    num_blocks=sa2_blocks, num_kernel_points=k2, learnable_kernels=learnable_kernels,
                                    drop_path_rate=drop_path_rate, block_offset=sa1_blocks, total_blocks=total_sa_blocks,
@@ -865,8 +979,7 @@ class NetLight(torch.nn.Module):
                                    flash_dim=self.flash_dim,
                                    memory_efficient_conv=self.memory_efficient_conv,
                                    sparse_max=self.sparse_max,
-                                   refl_pool='max',
-                                   radius=self.radius, spread=self.spread, point_norm=self.point_norm)
+                                   refl_pool='max', loops=self.loops, **sa_switch)
         self.sa3_module = SAModule(0.085, self.k_neighbors, [sa_in(C2, k3), C3 * 4, C3],
                                    num_blocks=sa3_blocks, num_kernel_points=k3, learnable_kernels=learnable_kernels,
                                    drop_path_rate=drop_path_rate, block_offset=sa1_blocks + sa2_blocks,
@@ -876,13 +989,13 @@ class NetLight(torch.nn.Module):
                                    flash_dim=self.flash_dim,
                                    memory_efficient_conv=self.memory_efficient_conv,
                                    sparse_max=self.sparse_max,
-                                   refl_pool='max',
-                                   radius=self.radius, spread=self.spread, point_norm=self.point_norm)
+                                   refl_pool='max', **sa_switch)
 
         # Grid unpooling (KPConvX-style) - no interpolation, sharp boundaries
+        self.fine_mlp = make_fine_mlp(32) if self.fine else None
         self.fp3_module = FPModule([C3 + C2, C3, C3], num_groups=8, point_norm="gn")
         self.fp2_module = FPModule([C3 + C1, C3, C3], num_groups=8, point_norm="gn")
-        self.fp1_module = FPModule([C3, C3, C3], num_groups=8, point_norm="gn", guided_fusion=False)
+        self.fp1_module = FPModule([C3 + (32 if self.fine else 0), C3, C3], num_groups=8, point_norm="gn", guided_fusion=False)
 
         self.seg_head = (
             CompressedSegHead(C3, num_classes, compress=self.compressed_head_dim)
@@ -912,6 +1025,8 @@ class NetLight(torch.nn.Module):
         # Encoder: each SA module returns (x, pos, batch, refl, sf, cluster)
         sa1_out = self.sa1_module(*sa0_out, voxel_size=voxel_size)
         x1, pos1, batch1, refl1, sf, cluster1 = sa1_out
+        fine_feat = fine_point_features(self.fine_mlp, data.pos, data.reflectance, pos1[cluster1], refl1[cluster1],
+                                        self.sa1_module.resolution) if self.fine else None
 
         sa2_out = self.sa2_module(x1, pos1, batch1, refl1, sf, voxel_size=voxel_size)
         x2, pos2, batch2, refl2, sf, cluster2 = sa2_out
@@ -931,7 +1046,7 @@ class NetLight(torch.nn.Module):
         # Decoder: grid unpooling using cluster indices
         x, batch = self.fp3_module(x3, batch3, x2, batch2, cluster3)
         x, batch = self.fp2_module(x, batch, x1, batch1, cluster2)
-        x, batch = self.fp1_module(x, batch, None, sa0_out[2], cluster1)
+        x, batch = self.fp1_module(x, batch, fine_feat, sa0_out[2], cluster1)
 
         if self.training:
             self.last_features = x

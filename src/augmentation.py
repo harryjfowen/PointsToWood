@@ -145,26 +145,50 @@ def compress_reflectance_contrast(reflectance, alpha_range=(0.05, 1.0)):
     return reflectance * alpha
 
 
-def scale_shift_reflectance(reflectance, scale_range=(0.5, 1.5), shift_range=(-0.2, 0.2)):
-    """Per-sample scale and shift. Preserves local contrast; varies absolute level.
-
-    Covers scanner-to-scanner calibration offsets — same tree, different absolute
-    intensity, same relative wood/leaf ordering.
-    """
-    scale = torch.empty(1, device=reflectance.device).uniform_(*scale_range).item()
-    shift = torch.empty(1, device=reflectance.device).uniform_(*shift_range).item()
-    return (reflectance * scale + shift).clamp(-1.0, 1.0)
-
-
 def flip_reflectance(reflectance):
     """Negate all reflectance values.
 
     Simulates uncalibrated phase-shift TLS where raw intensity is not radiometrically
     corrected: bark at grazing incidence can appear darker than leaves, inverting the
-    calibrated convention. Gated on Cohen's d ≥ 0.3 so it only fires when there is
-    real contrast to invert.
+    calibrated convention. The network learns both polarities.
     """
     return -reflectance
+
+
+def _is_constant(reflectance):
+    return reflectance.numel() == 0 or (reflectance.max() - reflectance.min()).item() < 1e-8
+
+
+def rank_stretch_reflectance(reflectance, exponent_range=(-0.5, 0.5)):
+    """Bend the brightness levels: u = (r + 1) / 2, u -> u ** e, back to [-1, 1].
+
+    e = exp(U(-0.5, 0.5)). The order of the points is kept, only the spacing changes.
+    """
+    u = ((reflectance + 1.0) * 0.5).clamp(0.0, 1.0)
+    e = torch.exp(torch.empty(1, device=reflectance.device).uniform_(*exponent_range)).item()
+    return u.pow(e) * 2.0 - 1.0
+
+
+def drift_reflectance(reflectance, pos, max_change=0.3):
+    """Add a linear ramp along a random 3D direction across the cube, then clamp.
+
+    The ramp goes from 0 at the low end to 1 at the high end of the cube along the direction.
+    Its total change is U(0, max_change).
+    """
+    direction = torch.randn(3, device=reflectance.device)
+    direction = direction / direction.norm().clamp(min=1e-8)
+    proj = pos[:, :3].to(reflectance.dtype) @ direction.to(reflectance.dtype)
+    span = (proj.max() - proj.min()).clamp(min=1e-8)
+    ramp = (proj - proj.min()) / span
+    change = torch.empty(1, device=reflectance.device).uniform_(0.0, max_change).item()
+    return (reflectance + change * ramp).clamp(-1.0, 1.0)
+
+
+def speckle_reflectance(reflectance, sigma_range=(0.0, 0.15)):
+    """Add normal noise per point, sigma ~ U(sigma_range), then clamp to [-1, 1]."""
+    sigma = torch.empty(1, device=reflectance.device).uniform_(*sigma_range).item()
+    noise = torch.randn_like(reflectance) * sigma
+    return (reflectance + noise).clamp(-1.0, 1.0)
 
 
 def reflectance_label_separation(reflectance, labels, min_class_points=32):
@@ -220,15 +244,16 @@ def augmentations(pos, reflectance, label, mode: str = "train", edge_scores=None
       Jitter (15%, 1–6 mm): phase-shift sensor noise; < 20% of SA1 radius (32 mm).
       Sparse wood (20%, mixed only, drop 40–75%): single-scan occlusion of thin branches.
 
-    Reflectance — two regimes, four ops each, one Cohen's d gate:
+    Reflectance (training only). Ranked reflectance already removes scanner scale and
+    offset, so the network sees brightness levels and differences:
 
-      Hard mixed (difficulty ≥ 0.4): 80% clean — twig-in-leaf zones need real signal.
-        10% constant dropout + 10% scale_shift cover uncalibrated hard-zone samples.
+      Hard cubes (difficulty >= 0.4): 10% constant dropout, 10% flip, else untouched.
+      Other cubes: constant dropout 35% at refl_info = 0 down to ~11% at refl_info = 1
+        (refl_info = |Cohen's d| clamped to [0, 1]; None for pure samples -> 0),
+        then compress 10%, then flip 10%. No Cohen's d gate on flip.
 
-      All other samples: Cohen's d gates dropout intensity.
-        refl_info = |Cohen's d| clamped to [0, 1]; None (pure samples) → 0.
-        Dropout: 35% at refl_info=0 (uninformative) → ~11% at refl_info=1 (discriminative).
-        Compress, scale_shift, flip each at fixed 10%. Flip gated at d ≥ 0.3.
+      Three mild ops after that, each drawn on its own and skipped on constant reflectance:
+        rank stretch 50%, drift 30% (linear ramp along a random direction), speckle 30%.
 
     Reflectance dropout replaces values with a uniform constant c ~ U(-1, 1) rather
     than zeros. A constant input gives M_refl ≡ 0 (no local gradient) without
@@ -270,36 +295,40 @@ def augmentations(pos, reflectance, label, mode: str = "train", edge_scores=None
         is_hard = difficulty >= 0.4
 
         if is_hard:
-            # Hard twig-in-leaf zones: mostly clean. Small dropout and scale_shift slots
-            # cover uncalibrated scanners where even hard-zone reflectance is unreliable.
+            # Hard twig-in-leaf zones: mostly clean.
             p = torch.rand(1).item()
             if p < 0.10:
                 reflectance = reflectance_constant_dropout(reflectance)
             elif p < 0.20:
-                reflectance = scale_shift_reflectance(reflectance)
+                reflectance = flip_reflectance(reflectance)
             # else: clean (80%)
 
         else:
             # Cohen's d between wood and leaf in this sample. None for pure samples
-            # (only one class present) → treat as uninformative (refl_info = 0).
+            # (only one class present) -> treat as uninformative (refl_info = 0).
             cohens_d = reflectance_label_separation(reflectance, label)
             refl_info = min(1.0, cohens_d) if cohens_d is not None else 0.0
 
             p = torch.rand(1).item()
-            p_dropout  = 0.35 * (1.0 - 0.70 * refl_info)  # 35% → ~11%
+            p_dropout  = 0.35 * (1.0 - 0.70 * refl_info)  # 35% -> ~11%
             p_compress = p_dropout + 0.10
-            p_scale    = p_compress + 0.10
-            p_flip     = p_scale + 0.10  # gated: only fires when d ≥ 0.3
+            p_flip     = p_compress + 0.10
 
             if p < p_dropout:
                 reflectance = reflectance_constant_dropout(reflectance)
             elif p < p_compress:
                 reflectance = compress_reflectance_contrast(reflectance)
-            elif p < p_scale:
-                reflectance = scale_shift_reflectance(reflectance)
-            elif p < p_flip and cohens_d is not None and cohens_d >= 0.3:
+            elif p < p_flip:
                 reflectance = flip_reflectance(reflectance)
             # else: clean
+
+        # Mild ops, each on its own draw (independent of the ops above).
+        if not _is_constant(reflectance) and torch.rand(1).item() < 0.50:
+            reflectance = rank_stretch_reflectance(reflectance)
+        if not _is_constant(reflectance) and torch.rand(1).item() < 0.30:
+            reflectance = drift_reflectance(reflectance, pos)
+        if not _is_constant(reflectance) and torch.rand(1).item() < 0.30:
+            reflectance = speckle_reflectance(reflectance)
 
     elif mode == "val_no_reflectance":
         reflectance = torch.zeros_like(reflectance)

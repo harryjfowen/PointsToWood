@@ -62,7 +62,7 @@ from torch_geometric.typing import (
     torch_sparse,
 )
 from torch_geometric.utils import add_self_loops, remove_self_loops
-from torch_scatter import scatter_max, scatter_add
+from torch_scatter import scatter_max, scatter_min, scatter_add
 
 
 def _eigvalsh_3x3_analytical(M: Tensor) -> Tensor:
@@ -106,6 +106,11 @@ def _eigvalsh_3x3_analytical(M: Tensor) -> Tensor:
     return torch.nan_to_num(eigvals, nan=0.0, posinf=0.0, neginf=0.0).to(dtype_in)
 
 
+def _sym_eigvals_3x3(M: Tensor) -> Tensor:
+    """Eigenvalues (ascending) of the symmetric part of a batch of 3x3 matrices."""
+    return _eigvalsh_3x3_analytical((M + M.transpose(-1, -2)) * 0.5)
+
+
 def fibonacci_sphere(n: int, radius: float = 1.0) -> Tensor:
     """Kernel directions on unit sphere for routing."""
     if n == 1:
@@ -120,6 +125,75 @@ def fibonacci_sphere(n: int, radius: float = 1.0) -> Tensor:
     return torch.cat([origin, torch.stack([x, y, z], dim=1) * radius], dim=0)
 
 
+# ---------------------------------------------------------------- steer helpers
+# Reflectance steering. All helpers work on the edge list of one coarse node set.
+# Shifts (rmax / rmin) cancel in every ratio below, so they only keep numbers in range.
+
+def _shift_for(beta, refl_j, index, dim_size):
+    """Per-edge shift: rmax of the focal node for beta >= 0, rmin for beta < 0."""
+    rmax = scatter_max(refl_j, index, dim=0, dim_size=dim_size)[0]
+    rmin = scatter_min(refl_j, index, dim=0, dim_size=dim_size)[0]
+    beta = torch.as_tensor(beta, dtype=rmax.dtype, device=rmax.device)
+    shift = torch.where(beta >= 0, rmax, rmin)
+    return shift[index]
+
+
+def steer_gather_weights(a, r, index, betas, dim_size):
+    """Gathering weights W[g] (3, E, K) for the three strengths (bright, even, dim).
+
+    Input: the gathering edges only. a [E, K] kernel weights, r [E] reflectance,
+    index [E] focal node of each edge.
+    W[g, e, k] = a_ek * exp(beta_g (r_e - shift)) / sum over edges e' of the same focal
+    node of a_e'k * exp(beta_g (r_e' - shift)). A zero denominator gives 0.
+    """
+    out = []
+    for g in range(3):  # three strengths, not a loop over nodes or edges
+        beta = betas[g]
+        e = torch.exp(beta * (r - _shift_for(beta, r, index, dim_size)))
+        ae = a * e.unsqueeze(1)
+        den = scatter_add(ae, index, dim=0, dim_size=dim_size)[index]
+        out.append(ae / torch.where(den > 0, den, torch.ones_like(den)))
+    return torch.stack(out, dim=0)
+
+
+def steer_tensor(rel_dir, refl_j, index, beta, nonself, dim_size):
+    """M = sum_j w_j u u^T / sum_j w_j over non-self edges, w_j = exp(beta (r_j - shift)).
+
+    Trace is 1. A node without non-self neighbours gets identity / 3.
+    """
+    w = nonself.to(rel_dir.dtype) * torch.exp(beta * (refl_j - _shift_for(beta, refl_j, index, dim_size)))
+    outer = (rel_dir.unsqueeze(-1) * rel_dir.unsqueeze(-2)).view(-1, 9)
+    num = scatter_add(w.unsqueeze(1) * outer, index, dim=0, dim_size=dim_size)
+    den = scatter_add(w, index, dim=0, dim_size=dim_size)
+    has = den > 0
+    M = num / torch.where(has, den, torch.ones_like(den)).unsqueeze(1)
+    eye3 = torch.eye(3, dtype=M.dtype, device=M.device).reshape(1, 9) / 3.0
+    M = torch.where(has.unsqueeze(1), M, eye3)
+    return M.view(-1, 3, 3)
+
+
+STEER_SIGMAS = (0.19, 0.375)
+
+
+def steer_readings(dists, refl_j, index, betas, dim_size):
+    """Six brightness readings per node, self included.
+
+    For each sigma (in units of R) and each beta:
+        sum_j w_j r_j / sum_j w_j,  w_j = exp(beta r_j - (d_j / sigma)^2 / 2)
+    """
+    d = dists.squeeze(-1)
+    out = []
+    for sigma in STEER_SIGMAS:
+        for g in range(3):
+            e = betas[g] * refl_j - (d / sigma).pow(2) / 2.0
+            top = scatter_max(e, index, dim=0, dim_size=dim_size)[0][index]
+            w = torch.exp(e - top)
+            num = scatter_add(w * refl_j, index, dim=0, dim_size=dim_size)
+            den = scatter_add(w, index, dim=0, dim_size=dim_size)
+            out.append(num / den.clamp(min=1e-30))
+    return torch.stack(out, dim=1)
+
+
 class AnisotropicConv(MessagePassing):
     def __init__(self,
                  local_nn: Optional[Callable] = None,
@@ -132,6 +206,7 @@ class AnisotropicConv(MessagePassing):
                  flashlight_out_dim: int = 0,
                  memory_efficient: bool = False,
                  real_dist: bool = False,
+                 steer: bool = False,
                  **kwargs):
         kwargs.setdefault('aggr', 'add')
         super().__init__(**kwargs)
@@ -154,7 +229,14 @@ class AnisotropicConv(MessagePassing):
         self.memory_efficient = bool(memory_efficient)
         # real_dist: positions are already in units of the radius; distances are used as they are.
         self.real_dist = bool(real_dist)
-        self.flashlight_in = 13 if self.real_dist else 11
+        # steer: three learned strengths (bright, even, dim), start [5, 0, -5], no weight decay.
+        self.steer = bool(steer)
+        if self.steer:
+            self.steer_beta = nn.Parameter(torch.tensor([5.0, 0.0, -5.0]))
+        self.last_M_bright = None  # set by each steer forward, read by SAModule (follow)
+        self.last_M_dim = None     # kept for tests and checks
+        # Flashlight size: steer 23, radius 13, old 11.
+        self.flashlight_in = 23 if self.steer else (13 if self.real_dist else 11)
 
         if not use_softmax:
             from sparsemax import Sparsemax
@@ -191,7 +273,8 @@ class AnisotropicConv(MessagePassing):
         reset(self.global_nn)
 
     def forward(self, x: Union[OptTensor, PairOptTensor],
-                pos: Union[Tensor, PairTensor], edge_index: Adj) -> Tensor:
+                pos: Union[Tensor, PairTensor], edge_index: Adj,
+                gather: OptTensor = None) -> Tensor:
         """
         Args:
             x:   Node features [N, F] or pair for bipartite.
@@ -214,10 +297,10 @@ class AnisotropicConv(MessagePassing):
                 edge_index = torch_sparse.set_diag(edge_index)
 
         num_nodes = pos[1].size(0) if isinstance(pos, (list, tuple)) else pos.size(0)
-        return self.propagate(edge_index, x=x, pos=pos, num_nodes=num_nodes)
+        return self.propagate(edge_index, x=x, pos=pos, num_nodes=num_nodes, gather=gather)
 
     def message(self, x_j: OptTensor, pos_i: Tensor, pos_j: Tensor, index: Tensor,
-                num_nodes: Optional[int] = None):
+                num_nodes: Optional[int] = None, gather: OptTensor = None):
         rel_pos = (pos_j[:, :3] - pos_i[:, :3]).nan_to_num(nan=0.0, posinf=0.0, neginf=0.0)
         rel_dir = F.normalize(rel_pos, dim=1, eps=1e-6)
         dists   = torch.norm(rel_pos, dim=1, keepdim=True)
@@ -270,11 +353,17 @@ class AnisotropicConv(MessagePassing):
 
         # Density of the centre node (column 4 of pos_i, only in real-distance mode).
         density = pos_i[:, 4].to(feat.dtype) if pos_i.size(1) >= 5 else None
-        return (feat, weights, refl_j, rel_dir, refl_i, is_self_loop, dists, density)
+        # gather: which edges feed the feature gathering (steer mode); all edges otherwise.
+        if gather is None:
+            gather = torch.ones(feat.size(0), dtype=torch.bool, device=feat.device)
+        return (feat, weights, refl_j, rel_dir, refl_i, is_self_loop, dists, density, gather)
 
     def aggregate(self, inputs, index: Tensor,
                   ptr: Optional[Tensor] = None, dim_size: Optional[int] = None) -> Tensor:
-        feat, weights, refl_j, rel_dir, refl_i, is_self_loop, dists, density_e = inputs
+        feat, weights, refl_j, rel_dir, refl_i, is_self_loop, dists, density_e, gather = inputs
+        if self.steer:
+            return self._steer_aggregate(feat, weights, refl_j, rel_dir, is_self_loop, dists,
+                                         density_e, gather, index, dim_size)
 
         kernel_mass    = scatter_add(weights, index, dim=0, dim_size=dim_size)  # [N, K]
         neighbor_count = kernel_mass.sum(dim=1, keepdim=True).clamp(min=1e-8)  # [N, 1]
@@ -400,6 +489,97 @@ class AnisotropicConv(MessagePassing):
             self.last_refl_gate_per_point = mean_c.squeeze(1).clamp(0.0, 1.0).detach()
 
         return combined
+
+    @staticmethod
+    def _group_channels(c: int):
+        """Channel indices of the three strength groups (bright, even, dim) in the gathered
+        layout [x (c), rel_dir (3), dist (1), r for bright, even, dim (3)].
+
+        The c feature channels split into three nearly equal chunks. rel_dir and dist are bright.
+        Each reflectance channel belongs to its own strength.
+        """
+        groups = [[], [], []]
+        for f in range(c):  # channels, not nodes or edges
+            groups[min(2, 3 * f // c)].append(f)
+        groups[0] += list(range(c, c + 4))
+        for g in range(3):
+            groups[g].append(c + 4 + g)
+        return groups
+
+    def _steer_aggregate(self, feat, weights, refl_j, rel_dir, is_self_loop, dists,
+                         density_e, gather, index, dim_size):
+        """Steered gathering (features, nearest k only) and the 23-value flashlight (all edges)."""
+        n = dim_size
+        betas = self.steer_beta
+        dt = feat.dtype
+        F_ = feat.size(1)
+
+        # 1. Gathering. Only the gathering edges are touched, and each strength group is
+        # multiplied on its own, so the big [E, channels, K] tensor is never kept for backward.
+        g_idx = gather.nonzero(as_tuple=True)[0]
+        gi = index[g_idx]
+        a_g = weights[g_idx]
+        W = steer_gather_weights(a_g, refl_j[g_idx], gi, betas, n)          # [3, Eg, K]
+        ext = torch.cat([feat[g_idx], refl_j[g_idx].to(dt).unsqueeze(1).expand(-1, 3)], dim=1)
+        groups = self._group_channels(F_ - 4)
+        parts = []
+        for g in range(3):
+            sub = ext[:, groups[g]]                                         # [Eg, Fg]
+            if self.memory_efficient:
+                cols = [scatter_add(sub * W[g][:, k:k + 1].to(dt), gi, dim=0, dim_size=n)
+                        for k in range(W.size(2))]
+                parts.append(torch.stack(cols, dim=2))                      # [N, Fg, K]
+            else:
+                parts.append(scatter_add(sub.unsqueeze(-1) * W[g].unsqueeze(1).to(dt), gi, dim=0, dim_size=n))
+        order = [ch for grp in groups for ch in grp]
+        perm = torch.argsort(torch.tensor(order, device=feat.device))
+        agg = torch.cat(parts, dim=1)[:, perm, :]                           # [N, F+3, K], original order
+        del parts, W, ext
+        # Kernel mass of the gathering edges and their count n_i (as in the unsteered path).
+        kmass = scatter_add(a_g, gi, dim=0, dim_size=n)                     # [N, K]
+        n_i = kmass.sum(dim=1, keepdim=True).clamp(min=1e-8)
+        agg = agg * (kmass / n_i).unsqueeze(1).to(dt)
+        agg_feat = agg.transpose(1, 2).contiguous().view(n, -1)
+        del agg
+
+        # 2. Summary tensors over ALL edges within R (self edge has rel_dir 0 and no weight).
+        nonself = ~is_self_loop
+        outer = (rel_dir.unsqueeze(-1) * rel_dir.unsqueeze(-2)).view(-1, 9)
+        cnt = scatter_add(torch.ones(index.size(0), dtype=dt, device=feat.device), index, dim=0, dim_size=n)
+        M_geom = (scatter_add(outer, index, dim=0, dim_size=n) / cnt.clamp(min=1.0).unsqueeze(1)).view(n, 3, 3)
+        M_bright = steer_tensor(rel_dir, refl_j, index, betas[0], nonself, n)
+        M_dim = steer_tensor(rel_dir, refl_j, index, betas[2], nonself, n)
+        self.last_M_bright = M_bright
+        self.last_M_dim = M_dim
+        readings = steer_readings(dists, refl_j, index, betas, n).to(dt)
+
+        entries = M_bright.reshape(n, 9)[:, [0, 1, 2, 4, 5, 8]]   # six unique entries
+        non_self_f = nonself.to(dists.dtype)
+        n_non = scatter_add(non_self_f, index, dim=0, dim_size=n)
+        sum_d = scatter_add(dists.squeeze(-1) * non_self_f, index, dim=0, dim_size=n)
+        mean_dist = (sum_d / n_non.clamp(min=1.0)).unsqueeze(1)
+        if density_e is None:
+            density = torch.zeros(n, device=feat.device, dtype=dt)
+        else:
+            density = scatter_max(density_e, index, dim=0, dim_size=n)[0]
+
+        flashlight_raw = torch.cat([
+            _sym_eigvals_3x3(M_geom), _sym_eigvals_3x3(M_bright), _sym_eigvals_3x3(M_dim),
+            readings, entries.to(dt), density.to(dt).unsqueeze(1), mean_dist.to(dt),
+        ], dim=-1)
+        flashlight_raw = torch.nan_to_num(flashlight_raw, nan=0.0, posinf=0.0, neginf=0.0)
+
+        # 3. Same tail as the old path: local MLP on the gathered features, flashlight MLP beside it.
+        agg_feat = torch.nan_to_num(agg_feat, nan=0.0, posinf=0.0, neginf=0.0)
+        if self.flashlight_mlp is not None:
+            if self.local_nn is not None:
+                agg_feat = self.local_nn(agg_feat)
+            combined = torch.cat([agg_feat, self.flashlight_mlp(flashlight_raw)], dim=-1)
+        else:
+            combined = torch.cat([agg_feat, flashlight_raw], dim=-1)
+            if self.local_nn is not None:
+                combined = self.local_nn(combined)
+        return torch.nan_to_num(combined, nan=0.0, posinf=0.0, neginf=0.0)
 
     def update(self, aggr_out: Tensor) -> Tensor:
         if self.global_nn is not None:
