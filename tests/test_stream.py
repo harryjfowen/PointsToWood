@@ -3,7 +3,6 @@
 The checks use plain numpy (not the module's own functions) wherever they compare results.
 """
 import os
-import subprocess
 import sys
 import tempfile
 import traceback

@@ -62,7 +62,6 @@ def test_3_inverted_brightness_swaps_halves():
         cols.append(keep)
         rows.append(torch.full((len(keep),), i, dtype=torch.long))
     row, col = torch.cat(rows), torch.cat(cols)
-    dist = (pos[col] - pos[row]).norm(dim=1)
     rank = torch.cat([torch.arange(len(r)) for r in rows])
     res = {}
     for name, r in (('orig', refl), ('inv', -refl)):
