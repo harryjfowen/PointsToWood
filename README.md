@@ -134,6 +134,8 @@ python distill.py --region fin --preprocess --teacher-model h4mcc-eu.pth
 
 A 3-stage encoder-decoder with a custom anisotropic convolution operator. LiDAR reflectance acts as a spatial modulator — weighting geometric neighbour contributions based on material properties rather than being treated as a flat input feature. The model falls back to geometry alone when reflectance is absent.
 
+New models use fixed-radius neighbourhoods (KPConv-style): each stage takes up to 32 points within a radius of 2.5 cell sizes, with true distances and the number of points found, and `point_norm` normalises each point on its own, so predictions do not depend on which other cubes share a batch. Checkpoints store these settings; checkpoints without them run the original k-NN network unchanged. Two further settings exist but are off: `spread` (neighbours picked evenly over the radius) and `drop_prob` (random point dropping in training).
+
 Supervision uses a multi-scale contrastive boundary loss at every encoder stage and a cyclical focal loss schedule (0 → peak → 0 over training) to stabilise early gradients while focusing on hard boundary points mid-training. Decoder unpooling uses encoder cluster indices rather than k-NN interpolation.
 
 Student models use the same architecture compressed by channel width and block depth, trained via knowledge distillation from the teacher.

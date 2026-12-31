@@ -71,6 +71,7 @@ class PlotDataset(TrainingDataset):
         self.density_aug_prob = 0.0
         self.density_aug_spacing_min = 0.01
         self.density_aug_spacing_max = 0.04
+        self.drop_prob = 0.0  # set by the trainer for the training dataset only
         self.denoise = denoise
         self.denoise_k = denoise_k
         self.denoise_std = denoise_std

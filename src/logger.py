@@ -545,6 +545,9 @@ class ModelManager:
             'sa3_blocks',
             'compressed_head',
             'compressed_head_dim',
+            'radius',
+            'spread',
+            'point_norm',
         ):
             if hasattr(self.model, key):
                 value = getattr(self.model, key)

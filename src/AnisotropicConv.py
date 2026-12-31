@@ -131,6 +131,7 @@ class AnisotropicConv(MessagePassing):
                  softmax_temperature: float = 1.0,
                  flashlight_out_dim: int = 0,
                  memory_efficient: bool = False,
+                 real_dist: bool = False,
                  **kwargs):
         kwargs.setdefault('aggr', 'add')
         super().__init__(**kwargs)
@@ -151,6 +152,9 @@ class AnisotropicConv(MessagePassing):
         self.use_softmax = use_softmax
         self.softmax_temperature = float(max(1e-3, softmax_temperature))
         self.memory_efficient = bool(memory_efficient)
+        # real_dist: positions are already in units of the radius; distances are used as they are.
+        self.real_dist = bool(real_dist)
+        self.flashlight_in = 13 if self.real_dist else 11
 
         if not use_softmax:
             from sparsemax import Sparsemax
@@ -167,7 +171,7 @@ class AnisotropicConv(MessagePassing):
             h1 = max(64, self.flashlight_out_dim * 4)
             h2 = max(32, self.flashlight_out_dim * 2)
             self.flashlight_mlp = nn.Sequential(
-                nn.Linear(11, h1),
+                nn.Linear(self.flashlight_in, h1),
                 nn.LeakyReLU(inplace=True),
                 nn.LayerNorm(h1),
                 nn.Linear(h1, h2),
@@ -217,8 +221,9 @@ class AnisotropicConv(MessagePassing):
         rel_pos = (pos_j[:, :3] - pos_i[:, :3]).nan_to_num(nan=0.0, posinf=0.0, neginf=0.0)
         rel_dir = F.normalize(rel_pos, dim=1, eps=1e-6)
         dists   = torch.norm(rel_pos, dim=1, keepdim=True)
-        max_d, _ = scatter_max(dists, index, dim=0,
-                               dim_size=num_nodes if num_nodes is not None else None)
+        if not self.real_dist:
+            max_d, _ = scatter_max(dists, index, dim=0,
+                                   dim_size=num_nodes if num_nodes is not None else None)
 
         kernel_dirs = (self.kernel_dirs if self.kernel_dirs is not None
                        else F.normalize(self.kernel_points, dim=1, eps=1e-6)).unsqueeze(0)
@@ -242,8 +247,11 @@ class AnisotropicConv(MessagePassing):
             w_non = w_non / w_non.sum(dim=1, keepdim=True).clamp(min=1e-8)
             weights[non_self] = w_non
 
-        norm_radius = max_d[index].clamp(min=1e-8)
-        dist_norm   = (dists / norm_radius).clamp(0.0, 4.0)
+        if self.real_dist:
+            dist_norm = dists.clamp(0.0, 1.0)  # true length in units of the radius
+        else:
+            norm_radius = max_d[index].clamp(min=1e-8)
+            dist_norm   = (dists / norm_radius).clamp(0.0, 4.0)
 
         feat_list = [rel_dir, dist_norm]
         if x_j is not None:
@@ -260,11 +268,13 @@ class AnisotropicConv(MessagePassing):
             max_ent = math.log(max(weights.size(1), 2))
             self.kernel_entropy = (ent / max_ent).clamp(0.0, 1.0)
 
-        return (feat, weights, refl_j, rel_dir, refl_i, is_self_loop)
+        # Density of the centre node (column 4 of pos_i, only in real-distance mode).
+        density = pos_i[:, 4].to(feat.dtype) if pos_i.size(1) >= 5 else None
+        return (feat, weights, refl_j, rel_dir, refl_i, is_self_loop, dists, density)
 
     def aggregate(self, inputs, index: Tensor,
                   ptr: Optional[Tensor] = None, dim_size: Optional[int] = None) -> Tensor:
-        feat, weights, refl_j, rel_dir, refl_i, is_self_loop = inputs
+        feat, weights, refl_j, rel_dir, refl_i, is_self_loop, dists, density_e = inputs
 
         kernel_mass    = scatter_add(weights, index, dim=0, dim_size=dim_size)  # [N, K]
         neighbor_count = kernel_mass.sum(dim=1, keepdim=True).clamp(min=1e-8)  # [N, 1]
@@ -326,9 +336,20 @@ class AnisotropicConv(MessagePassing):
         # 11-channel flashlight: three eigenvalue spectra + mean contrast + local dynamic range.
         # mean_c and c_max together let the MLP distinguish a specular outlier
         # (c_max >> mean_c) from a genuine wood/leaf interface (both similar and large).
-        flashlight_raw = torch.cat(
-            [eigvals_geom, eigvals_refl, eigvals_cobright, mean_c, c_max_out], dim=-1
-        )
+        flashlight_parts = [eigvals_geom, eigvals_refl, eigvals_cobright, mean_c, c_max_out]
+        if self.real_dist:
+            # Two extra entries: neighbour count (log scale) and mean distance to non-self neighbours.
+            # Same value on every edge of a node, so max over the node gives the node value.
+            if density_e is None:
+                density = torch.zeros(n_pts, device=feat.device, dtype=feat.dtype)
+            else:
+                density = scatter_max(density_e, index, dim=0, dim_size=dim_size)[0]
+            non_self_f = (~is_self_loop).to(dists.dtype)
+            n_non = scatter_add(non_self_f, index, dim=0, dim_size=dim_size)
+            sum_d = scatter_add(dists.squeeze(-1) * non_self_f, index, dim=0, dim_size=dim_size)
+            mean_dist = (sum_d / n_non.clamp(min=1.0)).unsqueeze(1)  # 0 when no neighbour
+            flashlight_parts += [density.to(feat.dtype).unsqueeze(1), mean_dist.to(feat.dtype)]
+        flashlight_raw = torch.cat(flashlight_parts, dim=-1)
         flashlight_raw = torch.nan_to_num(flashlight_raw, nan=0.0, posinf=0.0, neginf=0.0)
 
         # Geometry aggregation

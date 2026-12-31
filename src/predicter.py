@@ -137,6 +137,11 @@ def _infer_model_config(model_name, checkpoint, state_dict):
 
     k_neighbors = int(saved_cfg.get('k_neighbors', distill_cfg.get('student_k_neighbors', 16)))
 
+    # Density options: missing keys (old checkpoints) give the old behaviour.
+    radius = float(saved_cfg.get('radius', 0.0))
+    spread = bool(saved_cfg.get('spread', False))
+    point_norm = bool(saved_cfg.get('point_norm', False))
+
     return {
         'model_family': model_family,
         'c_base': c_base,
@@ -153,6 +158,9 @@ def _infer_model_config(model_name, checkpoint, state_dict):
         'sa3_blocks': sa3_blocks,
         'compressed_head': compressed_head,
         'compressed_head_dim': compressed_head_dim,
+        'radius': radius,
+        'spread': spread,
+        'point_norm': point_norm,
     }
 
 
@@ -211,6 +219,9 @@ def load_inference_model(args, device=None):
             compressed_head=inferred['compressed_head'],
             compressed_head_dim=inferred['compressed_head_dim'],
             k_neighbors=inferred['k_neighbors'],
+            radius=inferred['radius'],
+            spread=inferred['spread'],
+            point_norm=inferred['point_norm'],
         ).to(device)
         model_label = "EU/Global"
     else:
@@ -231,6 +242,9 @@ def load_inference_model(args, device=None):
             sparse_max=inferred['sparse_max'],
             compressed_head=inferred['compressed_head'],
             compressed_head_dim=inferred['compressed_head_dim'],
+            radius=inferred['radius'],
+            spread=inferred['spread'],
+            point_norm=inferred['point_norm'],
         ).to(device)
         model_label = "Biome"
 

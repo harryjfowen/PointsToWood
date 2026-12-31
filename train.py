@@ -100,6 +100,12 @@ if __name__ == '__main__':
         args.spatial_mix_lite = True
         args.learnable_kernels = False
         args.k_neighbors = 32
+        # Density robustness: fixed radius (2.5 cells per stage), per-point norm,
+        # and random point drops in training (30% of cubes).
+        args.radius = 2.5
+        args.spread = False
+        args.point_norm = True
+        args.drop_prob = 0.0
         args.compressed_head = True
         args.compressed_head_dim = 128
         args.min_points_per_batch = 16000

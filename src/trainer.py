@@ -1011,15 +1011,20 @@ def SemanticTraining(args):
     compressed_head = bool(getattr(args, 'compressed_head', False))
     compressed_head_dim = int(getattr(args, 'compressed_head_dim', 64))
     k_neighbors = int(getattr(args, 'k_neighbors', 16))
+    density_opts = dict(radius=float(getattr(args, 'radius', 0.0)),
+                        spread=bool(getattr(args, 'spread', False)),
+                        point_norm=bool(getattr(args, 'point_norm', False)))
     lr = getattr(args, 'lr', 1e-3)
     if 'eu' in args.model.lower() or 'global' in args.model.lower():
         from src.model import NetFull as Net
-        model = Net(num_classes=1, C=128, num_kernel_points=num_kernel_points, learnable_kernels=learnable_kernels, drop_path_rate=drop_path_rate, spatial_mix_lite=spatial_mix_lite, memory_efficient_conv=memory_efficient_conv, sparse_max=sparse_max, compressed_head=compressed_head, compressed_head_dim=compressed_head_dim, k_neighbors=k_neighbors).to(device)
+        model = Net(num_classes=1, C=128, num_kernel_points=num_kernel_points, learnable_kernels=learnable_kernels, drop_path_rate=drop_path_rate, spatial_mix_lite=spatial_mix_lite, memory_efficient_conv=memory_efficient_conv, sparse_max=sparse_max, compressed_head=compressed_head, compressed_head_dim=compressed_head_dim, k_neighbors=k_neighbors, **density_opts).to(device)
         weight_decay = 1e-2
     else:
         from src.model import NetLight as Net
-        model = Net(num_classes=1, C=16, num_kernel_points=num_kernel_points, learnable_kernels=True, drop_path_rate=drop_path_rate, spatial_mix_lite=spatial_mix_lite, memory_efficient_conv=memory_efficient_conv, sparse_max=sparse_max, compressed_head=compressed_head, compressed_head_dim=compressed_head_dim, k_neighbors=k_neighbors).to(device)
+        model = Net(num_classes=1, C=16, num_kernel_points=num_kernel_points, learnable_kernels=True, drop_path_rate=drop_path_rate, spatial_mix_lite=spatial_mix_lite, memory_efficient_conv=memory_efficient_conv, sparse_max=sparse_max, compressed_head=compressed_head, compressed_head_dim=compressed_head_dim, k_neighbors=k_neighbors, **density_opts).to(device)
         weight_decay = 1e-2
+    if density_opts['radius'] > 0:
+        print(f"Density: radius {density_opts['radius']} cells, spread={density_opts['spread']}, point_norm={density_opts['point_norm']}")
     if spatial_mix_lite:
         print("SpatialMix-lite enabled (SA2 residual blocks)")
     if memory_efficient_conv:
@@ -1054,6 +1059,7 @@ def SemanticTraining(args):
     print(f'{"="*60}\n')
 
     train_dataset = create_train_dataset(args, device)
+    train_dataset.drop_prob = float(getattr(args, 'drop_prob', 0.0))  # training only
     train_loader = make_train_loader(args, train_dataset)
 
     # Write 10 PointCutMix sample PLYs for visualization when --pointcutmix is on

@@ -1,5 +1,6 @@
 import os
 import glob
+import math
 import random
 import re
 import torch
@@ -133,6 +134,7 @@ class TrainingDataset(Dataset, ABC):
         self.density_aug_prob = density_aug_prob
         self.density_aug_spacing_min = density_aug_spacing_min
         self.density_aug_spacing_max = density_aug_spacing_max
+        self.drop_prob = 0.0  # training only: chance of a random point drop per cube (see _random_drop)
 
         if self.denoise:
             print(f"Denoising enabled with k={denoise_k}, std_threshold={denoise_std}")
@@ -200,6 +202,26 @@ class TrainingDataset(Dataset, ABC):
             entry = self._shard[index]
             return entry['point_cloud'], entry.get('grid_size')
         return _load_voxel_source(self.keys[index])
+
+    def _random_drop(self, pos, reflectance, y, core):
+        """Train only: with probability drop_prob keep a random share of the points.
+
+        The share is log-uniform between 1/16 and 1, at least 128 points (or all if fewer),
+        and at least one core point is kept.
+        """
+        n = len(pos)
+        if self.mode != 'train' or getattr(self, 'drop_prob', 0.0) <= 0.0 or n == 0:
+            return pos, reflectance, y, core
+        if torch.rand(1).item() >= self.drop_prob:
+            return pos, reflectance, y, core
+        share = math.exp(torch.empty(1).uniform_(math.log(1.0 / 16.0), 0.0).item())
+        keep_n = min(n, max(int(round(share * n)), 128))
+        perm = torch.randperm(n)[:keep_n]
+        core_idx = torch.nonzero(core).view(-1)
+        if len(core_idx) > 0 and not bool(core[perm].any()):
+            perm[-1] = core_idx[torch.randint(len(core_idx), (1,))].item()  # no core in perm, so no duplicate
+        perm = perm.sort().values
+        return pos[perm], reflectance[perm], y[perm], core[perm]
 
     def __len__(self):
         return len(self.keys) + getattr(self, '_num_mix_slots', 0)
@@ -274,6 +296,8 @@ class TrainingDataset(Dataset, ABC):
             reflectance = reflectance[indices]
             y = y[indices]
             core = core[indices]
+
+        pos, reflectance, y, core = self._random_drop(pos, reflectance, y, core)
 
         edge_scores_for_aug = recompute_edge_scores(pos, y, batch=None, voxel_size=self.voxel_size)
         
