@@ -395,7 +395,209 @@ def test_real_network():
         'predict.py vs in-process run', np.max(np.abs(ref['pwood'].astype(np.float64) - pw)))
 
 
-TESTS = [test_thinning, test_rank_values, test_cut_cubes, test_predict_values_and_columns, test_real_network]
+# ---------------------------------------------------------------- pipeline, memory, LAS and messages
+
+def _expect_error(fn, msg):
+    try:
+        fn()
+    except Exception as e:
+        assert msg in str(e), (msg, str(e))
+        return
+    raise AssertionError(f'no error raised: {msg}')
+
+
+def _las_file(path, xyz, intensity=None, extra=()):
+    """LAS point format 7 with classification, optional intensity and extra (name, array) dimensions."""
+    import laspy
+    las = laspy.create(file_version='1.4', point_format=7)
+    las.header.offsets = xyz.min(0)
+    las.header.scales = [0.001, 0.001, 0.001]
+    las.x, las.y, las.z = xyz[:, 0], xyz[:, 1], xyz[:, 2]
+    las.classification = (np.arange(len(xyz)) % 5).astype(np.uint8)
+    if intensity is not None:
+        las.intensity = intensity
+    for nm, v in extra:
+        las.add_extra_dim(laspy.ExtraBytesParams(name=nm, type=v.dtype))
+        las[nm] = v
+    las.write(path)
+
+
+def test_background_errors():
+    import threading
+    rng = np.random.default_rng(9)
+    xyz, r = _cloud(rng, 30000)
+    path = os.path.join(WORK, 'err_in.ply')
+    _write_ply(path, [('x', 'double', xyz[:, 0]), ('y', 'double', xyz[:, 1]), ('z', 'double', xyz[:, 2]),
+                      ('reflectance', 'float', r.astype(np.float32))])
+    out = os.path.join(WORK, 'err_out.ply')
+    from tqdm.auto import tqdm
+    tqdm(total=0).close()      # starts tqdm's monitor thread once, so it is not counted below
+    before = threading.active_count()
+    real_slices, real_runs = ps._layer_slots, ps._runs
+
+    class Boom(torch.nn.Module):
+        def forward(self, data):
+            raise RuntimeError('boom in network')
+    try:
+        def bad_slices(L, l, sp):
+            raise ValueError('boom in slicing')
+        ps._layer_slots = bad_slices          # error in the cutting thread
+        _expect_error(lambda: _predict(path, out, block=5000), 'boom in slicing')
+        ps._layer_slots = real_slices
+
+        def bad_runs(c):
+            raise ValueError('boom in batching')
+        ps._runs = bad_runs                   # error in the batching thread
+        _expect_error(lambda: _predict(path, out, block=5000), 'boom in batching')
+        ps._runs = real_runs
+
+        _expect_error(lambda: _predict(path, out, model=Boom(), block=5000), 'boom in network')
+    finally:
+        ps._layer_slots, ps._runs = real_slices, real_runs
+    assert threading.active_count() <= before, 'background threads still running after an error'
+    assert not os.path.exists(out + '.part'), 'partial output left behind'
+
+
+def test_out_of_memory_halving():
+    import contextlib
+    import io as _io
+    rng = np.random.default_rng(11)
+    xyz, r = _cloud(rng, 150000)
+    path = os.path.join(WORK, 'oom_in.ply')
+    _write_ply(path, [('x', 'double', xyz[:, 0]), ('y', 'double', xyz[:, 1]), ('z', 'double', xyz[:, 2]),
+                      ('reflectance', 'float', r.astype(np.float32))])
+    ref_out = os.path.join(WORK, 'oom_ref.ply')
+    _predict(path, ref_out)
+
+    class Big(torch.nn.Module):
+        """Stand-in: out of memory for any batch above one slot (CAP points)."""
+        raised = 0
+
+        def forward(self, data):
+            if data.pos.shape[0] > ps.CAP:
+                Big.raised += 1
+                raise torch.cuda.OutOfMemoryError('stand-in: batch too big')
+            return 10.0 * data.reflectance
+
+    out = os.path.join(WORK, 'oom_out.ply')
+    buf = _io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        _predict(path, out, model=Big(), points_per_batch=32768)
+    assert 'out of memory: slots per batch 2 -> 1' in buf.getvalue(), buf.getvalue()
+    assert 1 <= Big.raised <= 4, ('halved size must be kept', Big.raised)
+    a, _, _ = _read_ply_bin(ref_out)
+    b, _, _ = _read_ply_bin(out)
+    assert a.tobytes() == b.tobytes(), 'results differ after halving'
+
+    class Never(torch.nn.Module):
+        def forward(self, data):
+            raise torch.cuda.OutOfMemoryError('stand-in: always out of memory')
+    _expect_error(lambda: _predict(path, out, model=Never(), points_per_batch=32768), 'one slot per batch')
+
+
+def test_las_reflectance():
+    rng = np.random.default_rng(7)
+    xyz, _ = _cloud(rng, 20000)
+    inten = rng.integers(1, 60000, len(xyz)).astype(np.uint16)
+    refl = rng.normal(size=len(xyz)).astype(np.float32)
+    # the LAS answers must equal those of a PLY that holds the same values as its reflectance column
+    def same_as_ply(las_path, col, tag):
+        out = os.path.join(WORK, f'las_{tag}_out.ply')
+        _predict(las_path, out, block=3000)
+        rows, names, types = _read_ply_bin(out)
+        assert names[-2:] == ['prediction', 'pwood'] and col in names, names
+        ply = os.path.join(WORK, f'las_{tag}_as_ply.ply')
+        _write_ply(ply, [('x', 'double', rows['x']), ('y', 'double', rows['y']), ('z', 'double', rows['z']),
+                         ('reflectance', 'float', rows[col].astype(np.float32))])
+        out2 = os.path.join(WORK, f'las_{tag}_ply_out.ply')
+        _predict(ply, out2, block=3000)
+        ref, _, _ = _read_ply_bin(out2)
+        assert np.array_equal(ref['pwood'], rows['pwood']), ('LAS answers differ from PLY', tag)
+        return rows, names
+
+    # standard intensity is the reflectance when there is no refl dimension
+    p1 = os.path.join(WORK, 'las_int.las')
+    _las_file(p1, xyz, intensity=inten)
+    rows, names = same_as_ply(p1, 'intensity', 'int')
+    assert 'intensity' in names and 'classification' in names, names
+    assert np.array_equal(rows['intensity'], inten.astype(np.float64)), 'intensity values lost'
+    # an extra refl dimension is the reflectance, not the intensity
+    p2 = os.path.join(WORK, 'las_refl.las')
+    _las_file(p2, xyz, intensity=inten, extra=[('reflectance', refl)])
+    rows, names = same_as_ply(p2, 'reflectance', 'refl')
+    assert 'intensity' in names, names
+    assert np.array_equal(rows['reflectance'], refl.astype(np.float64)), 'reflectance values lost'
+    alt = os.path.join(WORK, 'las_refl_alt.ply')     # the same points with intensity as reflectance
+    _write_ply(alt, [('x', 'double', rows['x']), ('y', 'double', rows['y']), ('z', 'double', rows['z']),
+                     ('reflectance', 'float', rows['intensity'].astype(np.float32))])
+    alt_out = os.path.join(WORK, 'las_refl_alt_out.ply')
+    _predict(alt, alt_out, block=3000)
+    alt_rows, _, _ = _read_ply_bin(alt_out)
+    assert not np.array_equal(rows['pwood'], alt_rows['pwood']), 'intensity was used instead of reflectance'
+    # all-zero intensity counts as no reflectance
+    p3 = os.path.join(WORK, 'las_zero.las')
+    _las_file(p3, xyz, intensity=np.zeros(len(xyz), np.uint16))
+    out3 = os.path.join(WORK, 'las_zero_out.ply')
+    _predict(p3, out3, block=3000)
+    rows, names, _ = _read_ply_bin(out3)
+    assert 'intensity' not in names, names
+    assert np.max(np.abs(rows['pwood'] - 0.5)) < 1e-3, 'all-zero intensity must give shape-only answers'
+
+
+def test_memory_freed():
+    rng = np.random.default_rng(12)
+    xyz = rng.uniform(0, 6.0, (60000, 3)) * np.array([1.0, 1.0, 0.3])
+    r = rng.normal(size=len(xyz)).astype(np.float32)
+    path = os.path.join(WORK, 'free_in.ply')
+    _write_ply(path, [('x', 'double', xyz[:, 0]), ('y', 'double', xyz[:, 1]), ('z', 'double', xyz[:, 2]),
+                      ('reflectance', 'float', r)])
+    seen = {'checks': 0}
+    real = ps._layer_slots
+
+    def watch(L, l, sp):
+        lay = sorted(L)
+        i = lay.index(l)
+        for m in lay[:max(0, i - 2)]:
+            assert L[m]['P'].shape[0] == 0 and L[m]['R'].shape[0] == 0, ('early layer still holds points', m, l)
+        if i >= 1:
+            assert L[lay[i - 1]]['P'].shape[0] > 0, ('margin layer freed too early', lay[i - 1], l)
+        seen['checks'] += 1
+        seen['L'] = L
+        return real(L, l, sp)
+
+    ps._layer_slots = watch
+    try:
+        _predict(path, os.path.join(WORK, 'free_out.ply'), block=10000)
+    finally:
+        ps._layer_slots = real
+    assert seen['checks'] >= 4, 'plot must have several layers'
+    L = seen['L']
+    lay = sorted(L)
+    for m in lay[:-1]:
+        assert L[m]['P'].shape[0] == 0, ('layer kept after the run', m)
+    assert L[lay[-1]]['n'] > 0 and L[lay[-1]]['K'].shape[0] >= L[lay[-1]]['n'], 'keys must stay for the writing'
+
+
+def test_no_reflectance_message():
+    rng = np.random.default_rng(13)
+    xyz, r = _cloud(rng, 5000)
+    cols = [('x', 'double', xyz[:, 0]), ('y', 'double', xyz[:, 1]), ('z', 'double', xyz[:, 2])]
+    out = os.path.join(WORK, 'norefl_out.ply')
+    msgs = []
+    cases = [(cols, True), (cols + [('reflectance', 'float', np.full(len(xyz), 2.0, np.float32))], True),
+             (cols + [('reflectance', 'float', r.astype(np.float32))], False)]
+    for c, shape_only in cases:
+        path = os.path.join(WORK, 'norefl_in.ply')
+        _write_ply(path, c)
+        msgs.clear()
+        st = ps.predict_plot(path, out, _Stand(), 'cpu', info=msgs.append)
+        assert st['refl'] is (not shape_only)
+        assert any('shape alone' in m for m in msgs) == shape_only, msgs
+
+
+TESTS = [test_thinning, test_rank_values, test_cut_cubes, test_predict_values_and_columns,
+         test_background_errors, test_out_of_memory_halving, test_las_reflectance, test_memory_freed,
+         test_no_reflectance_message, test_real_network]
 
 
 def test_all():

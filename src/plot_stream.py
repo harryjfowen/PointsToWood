@@ -7,6 +7,8 @@ over blocks, layers and batches.
 """
 import math
 import os
+import queue
+import threading
 import time
 import types
 from collections import deque
@@ -490,7 +492,9 @@ def _roles(names):
     if None in xyz:
         raise ValueError(f'point cloud needs x, y and z columns, found: {names}')
     label = find(lambda c: 'label' in c) or find(lambda c: 'truth' in c)
-    return dict(x=xyz[0], y=xyz[1], z=xyz[2], refl=find(lambda c: 'refl' in c or 'intensity' in c), label=label)
+    # an extra 'refl' dimension wins over the standard intensity
+    refl = find(lambda c: 'refl' in c) or find(lambda c: 'intensity' in c)
+    return dict(x=xyz[0], y=xyz[1], z=xyz[2], refl=refl, label=label)
 
 
 def _source(path, block):
@@ -519,7 +523,7 @@ def _source(path, block):
         return dict(n=n, dt=dt, props=props, comments=comments, roles=_roles([p[0] for p in props]), load=load)
 
     # any other format: load the table in memory, then use the same code
-    df, _ = load_file(path, additional_headers=True)
+    df, _ = load_file(path, additional_headers=True, all_dims=True)
     names = [str(c) for c in df.columns]
     dt = np.dtype([(nm, '<f8') for nm in names])
     arr = np.empty(len(df), dt)
@@ -587,6 +591,17 @@ def _rank_table(hist, n, vmin, vmax):
     return (avg / (n - 1) * 2.0 - 1.0).astype(np.float32)
 
 
+def _refl_block(b, roles, no_refl, m):
+    """Reflectance of a block as a new float32 array; non-finite values become -inf."""
+    if no_refl or roles['refl'] is None:
+        return np.zeros(m, np.float32)
+    r = np.array(b[roles['refl']], np.float32)   # always a copy: the block may be a view of the input
+    bad = ~np.isfinite(r)
+    if bad.any():
+        r[bad] = -np.inf
+    return r
+
+
 def _thin(src, spacing, no_refl, threads, block):
     """Read the plot in blocks, keep the brightest return per cell, then turn reflectance into rank values.
     Reflectance is ranked over all points with finite coordinates and finite reflectance."""
@@ -607,22 +622,17 @@ def _thin(src, spacing, no_refl, threads, block):
             if a + block < n:
                 nx = io.submit(src['load'], a + block, min(block, n - a - block))
             x, y, z = _xyz(b, roles)
+            r = _refl_block(b, roles, no_refl, len(b))
+            lab = np.array(b[roles['label']], np.float32) if roles['label'] else np.zeros(len(b), np.float32)
             good = np.isfinite(x) & np.isfinite(y) & np.isfinite(z)
             if not good.all():
                 skipped += int(good.size - good.sum())
-                b = b[good]
-                x, y, z = _xyz(b, roles)
-            m = len(b)
+                x, y, z, r, lab = x[good], y[good], z[good], r[good], lab[good]
+            m = len(x)
             if m == 0:
                 continue
             if origin is None:
                 origin = np.floor([float(x[0]), float(y[0]), float(z[0])])
-            if no_refl or roles['refl'] is None:
-                r = np.zeros(m, np.float32)
-            else:
-                r = np.asarray(b[roles['refl']], np.float32)
-            r = np.where(np.isfinite(r), r, np.float32(-np.inf)).astype(np.float32)
-            lab = np.asarray(b[roles['label']], np.float32) if roles['label'] else np.zeros(m, np.float32)
             if not no_refl:
                 k, lo_, hi_ = _hist(r, r.view(np.uint32), hist)
                 nfin += k
@@ -643,7 +653,8 @@ def _thin(src, spacing, no_refl, threads, block):
     finally:
         pool.shutdown()
         io.shutdown()
-    return dict(L=L, origin=origin, skipped=skipped)
+    has_refl = (not no_refl) and roles['refl'] is not None and vmax - vmin >= 1e-8
+    return dict(L=L, origin=origin, skipped=skipped, refl=bool(has_refl))
 
 
 def read_plot(path, spacing=0.02, no_refl=False, threads=None, block=4_000_000):
@@ -764,15 +775,81 @@ def _layer_slots(L, l, sp):
     return z
 
 
-def _to_dev(a, device):
-    t = torch.from_numpy(np.ascontiguousarray(a))
-    if device.type == 'cuda':
-        return t.pin_memory().to(device, non_blocking=True)
-    return t.to(device)
+_END = object()      # end-of-stream mark between the background threads
 
 
-def _run(model, slots, base, spacing, G, T, angles, device, amp, adt):
-    """Run one batch of slots (each slot: layer, slot dict, slot number, points used)."""
+class _Stopped(Exception):
+    """Raised in a background thread when the main thread has stopped the pipeline."""
+
+
+def _put(q, item, stop):
+    while True:
+        if stop.is_set():
+            raise _Stopped()
+        try:
+            q.put(item, timeout=0.05)
+            return
+        except queue.Full:
+            pass
+
+
+def _get(q, stop, errs):
+    while True:
+        if errs:
+            raise errs[0]
+        if stop.is_set():
+            raise _Stopped()
+        try:
+            return q.get(timeout=0.05)
+        except queue.Empty:
+            pass
+
+
+def _start(fn, args, stop, errs):
+    """Run fn in a background thread. An error is kept in errs and stops the pipeline."""
+    def body():
+        try:
+            fn(*args)
+        except _Stopped:
+            pass
+        except BaseException as e:
+            errs.append(e)
+            stop.set()
+    t = threading.Thread(target=body, daemon=True)
+    t.start()
+    return t
+
+
+def _free(st):
+    """Drop points and brightness of a layer. Its keys and hash table stay for the writing."""
+    st['P'] = np.empty((0, 3), np.float32)
+    st['R'] = np.empty(0, np.float32)
+    st['Lb'] = np.empty(0, np.float32)
+
+
+def _cut(L, layers, spacing, out, stop):
+    """Background: slice layers, at most 2 ahead. A layer's points are freed once no later layer needs them."""
+    pool = ThreadPoolExecutor(2)
+    pending = deque()
+    nxt = 0
+    try:
+        while nxt < len(layers) or pending:
+            while nxt < len(layers) and len(pending) < 2:
+                pending.append((nxt, pool.submit(_layer_slots, L, layers[nxt], spacing)))
+                nxt += 1
+            i, fut = pending.popleft()
+            z = fut.result()
+            if i >= 1:
+                _free(L[layers[i - 1]])   # layers[i] has used its margin; no later layer needs layers[i-1]
+            _put(out, (layers[i], z, (z['cube'] >= 0).sum(1)), stop)
+        _put(out, _END, stop)
+    finally:
+        pool.shutdown(wait=True)
+
+
+def _build(slots, base, spacing, cuda):
+    """Everything before the network for a list of slots (layer, slot dict, slot number, points used):
+    points, cube numbers, radii and core indices. Pinned memory on CUDA."""
     pos_p, refl_p, bid_p, cpos_p, cg_p = [], [], [], [], []
     nb = 0
     nc = 0
@@ -787,36 +864,105 @@ def _run(model, slots, base, spacing, G, T, angles, device, amp, adt):
         cpos_p.append(sel + nb)
         cg_p.append(base[l] + idx[sel].astype(np.int64))
         nb += u
-    pos = np.concatenate(pos_p)
-    refl = np.concatenate(refl_p)
-    bid = np.concatenate(bid_p)
-    cpos = np.concatenate(cpos_p)
+    arr = dict(pos=np.concatenate(pos_p), refl=np.concatenate(refl_p),
+               bid=np.concatenate(bid_p).astype(np.int64), cpos=np.concatenate(cpos_p))
     cg = np.concatenate(cg_p)
     sf = np.zeros(nc, np.float32)
-    _radius(pos, bid, sf)
-    sf = np.maximum(sf, 1e-8).astype(np.float32)
+    _radius(arr['pos'], arr['bid'], sf)
+    arr['sf'] = np.maximum(sf, 1e-8).astype(np.float32)
+    t = {}
+    for k, a in arr.items():
+        t[k] = torch.from_numpy(np.ascontiguousarray(a))
+        if cuda:
+            t[k] = t[k].pin_memory()
+    return dict(slots=slots, cg=cg, t=t)
 
-    pt = _to_dev(pos, device)
-    rt = _to_dev(refl, device)
-    bt = _to_dev(bid.astype(np.int64), device)
-    st = _to_dev(sf, device)
-    vt = torch.tensor([100.0 * spacing], dtype=torch.float32, device=device)
-    acc = torch.zeros(len(pos), dtype=torch.float32, device=device)
+
+def _batch(slot_q, batch_q, base, spacing, state, cuda, stop, errs):
+    """Background: put the slots together into batches of state['S'] slots, at most 3 ahead."""
+    cur = []
+    while True:
+        item = _get(slot_q, stop, errs)
+        if item is _END:
+            break
+        l, z, used = item
+        cur += [(l, z, s, int(used[s])) for s in range(len(used))]
+        while True:
+            S = state['S']          # read once: the main thread may halve it
+            if len(cur) < S:
+                break
+            _put(batch_q, _build(cur[:S], base, spacing, cuda), stop)
+            cur = cur[S:]
+    if cur:
+        _put(batch_q, _build(cur, base, spacing, cuda), stop)
+    _put(batch_q, _END, stop)
+
+
+def _forward(model, bt, ctx):
+    """Network answers of one built batch, on the device: mean over the rotations, per core point."""
+    dev = ctx['device']
+    d = {k: v.to(dev, non_blocking=True) for k, v in bt['t'].items()}
+    vt = torch.tensor([100.0 * ctx['spacing']], dtype=torch.float32, device=dev)
+    acc = torch.zeros(len(d['pos']), dtype=torch.float32, device=dev)
     with torch.inference_mode():
-        for th in angles:
-            p = pt
+        for th in ctx['angles']:
+            p = d['pos']
             if th != 0.0:
                 c, s_ = math.cos(th), math.sin(th)
-                R = torch.tensor([[c, -s_, 0.0], [s_, c, 0.0], [0.0, 0.0, 1.0]],
-                                 dtype=torch.float32, device=device)
-                p = pt @ R.T
-            data = types.SimpleNamespace(pos=p, batch=bt, reflectance=rt, sf=st, voxel_size=vt)
-            with torch.amp.autocast(device.type, enabled=amp, dtype=adt):
+                R = torch.tensor([[c, -s_, 0.0], [s_, c, 0.0], [0.0, 0.0, 1.0]], dtype=torch.float32, device=dev)
+                p = d['pos'] @ R.T
+            data = types.SimpleNamespace(pos=p, batch=d['bid'], reflectance=d['refl'], sf=d['sf'], voxel_size=vt)
+            with torch.amp.autocast(dev.type, enabled=ctx['amp'], dtype=ctx['adt']):
                 out = model(data)
             acc.add_(torch.sigmoid(torch.nan_to_num(out.float().reshape(-1))))
-        vals = (acc[_to_dev(cpos, device)] / len(angles)).cpu().numpy()
-    G[cg] = vals
+        return acc[d['cpos']] / len(ctx['angles'])
+
+
+def _answers(model, bt, ctx):
+    """(batch, answers) pairs for a built batch. On out-of-memory the slots per batch are halved
+    and the batch is redone in parts; the smaller size is kept for the rest of the plot."""
+    try:
+        return [(bt, _forward(model, bt, ctx))]
+    except torch.cuda.OutOfMemoryError:
+        torch.cuda.empty_cache()
+        slots = bt['slots']
+        if len(slots) <= 1:
+            raise RuntimeError('out of memory on the device with one slot per batch: '
+                               'use a smaller model or a device with more memory') from None
+        new = max(1, len(slots) // 2)
+        ctx['state']['S'] = min(ctx['state']['S'], new)
+        print(f'  out of memory: slots per batch {len(slots)} -> {new}', flush=True)
+        out = []
+        for i in range(0, len(slots), new):
+            sub = _build(slots[i:i + new], ctx['base'], ctx['spacing'], ctx['cuda'])
+            out += _answers(model, sub, ctx)
+        return out
+
+
+def _done(item, G):
+    """Wait for one copy back from the device and store its answers."""
+    ev, host, cg, _ = item
+    ev.synchronize()
+    G[cg] = host.numpy()
+
+
+def _store(bt, vals, G, T, cuda, inflight):
+    """Keep the answers. On CUDA the copy back is async, with at most 4 batches in flight.
+    The batch is held until its copy is done, because its pinned memory is still in use."""
+    cg = bt['cg']
     T[cg] += 1
+    if not cuda:
+        G[cg] = vals.numpy()
+        return
+    while inflight and inflight[0][0].query():
+        _done(inflight.popleft(), G)
+    while len(inflight) >= 4:
+        _done(inflight.popleft(), G)
+    host = torch.empty(len(vals), dtype=torch.float32, pin_memory=True)
+    host.copy_(vals, non_blocking=True)
+    ev = torch.cuda.Event()
+    ev.record()
+    inflight.append((ev, host, cg, bt))
 
 
 def _is_pred(name):
@@ -825,7 +971,8 @@ def _is_pred(name):
 
 
 def _write(src, out_path, L, origin, base, G, spacing, is_wood, block, threads):
-    """Write every input point with its cell's answer. Returns (skipped, wood points)."""
+    """Write every input point with its cell's answer. Returns (skipped, wood points).
+    Blocks are read one ahead; lookups and row copies run over the threads; at most 3 blocks wait for the disk."""
     dt = src['dt']
     n = src['n']
     roles = src['roles']
@@ -844,63 +991,71 @@ def _write(src, out_path, L, origin, base, G, spacing, is_wood, block, threads):
     outlen = dst + 5
     rb = dt.itemsize
     part = out_path + '.part'
-    pool = ThreadPoolExecutor(threads)
-    wpool = ThreadPoolExecutor(1)
+    pool = ThreadPoolExecutor(threads)   # lookups and row copies
+    io = ThreadPoolExecutor(1)           # reads one block ahead
+    wr = ThreadPoolExecutor(1)           # writes behind
     skipped, wood = 0, 0
     try:
         with open(part, 'wb') as fo:
             fo.write(hdr)
-            futs = []
+            writes = deque()
+            nx = io.submit(src['load'], 0, min(block, n)) if n else None
             for a in range(0, n, block):
                 m = min(block, n - a)
-                b = src['load'](a, m)
+                b = nx.result()
+                if a + block < n:
+                    nx = io.submit(src['load'], a + block, min(block, n - a - block))
                 x, y, z = _xyz(b, roles)
                 good = np.isfinite(x) & np.isfinite(y) & np.isfinite(z)
                 gi = None if good.all() else np.flatnonzero(good)
                 if gi is not None:
                     skipped += m - len(gi)
+                    x, y, z = x[gi], y[gi], z[gi]
+                pg = np.zeros(len(x), np.float32)
+                if len(x):
+                    key, lo, od, c = _cells_block(pool, threads, x, y, z, origin, inv)
+                    jobs = [(lo + k, od[c[k]:c[k + 1]]) for k in range(len(c) - 1) if c[k + 1] > c[k]]
+                    # each point belongs to one layer, so the jobs write to separate entries of pg
+                    miss = sum(pool.map(lambda j: _find(key, L[j[0]]['tab'], L[j[0]]['sh'], L[j[0]]['K'],
+                                                        j[1], base[j[0]], G, pg), jobs))
+                    if miss:
+                        raise RuntimeError('a point has no kept cell; this should not happen')
                 if gi is None:
-                    xg, yg, zg = x, y, z
+                    pw = pg
                 else:
-                    xg, yg, zg = x[gi], y[gi], z[gi]
-                pg = np.zeros(len(xg), np.float32)
-                if len(xg):
-                    key, lo, od, c = _cells_block(pool, threads, xg, yg, zg, origin, inv)
-                    for k in range(len(c) - 1):
-                        if c[k + 1] > c[k]:
-                            l = lo + k
-                            st = L[l]
-                            bad = _find(key, st['tab'], st['sh'], st['K'], od[c[k]:c[k + 1]], base[l], G, pg)
-                            if bad:
-                                raise RuntimeError('a point has no kept cell; this should not happen')
-                pw = pg if gi is None else np.zeros(m, np.float32)
-                if gi is not None:
+                    pw = np.zeros(m, np.float32)
                     pw[gi] = pg
                 pred = (pw >= is_wood).astype(np.uint8)
                 wood += int(pred.sum())
                 raw = np.empty((m, outlen), np.uint8)
-                _glue(b.view(np.uint8).reshape(m, rb), segs, raw, pred, pw.view(np.uint8).reshape(m, 4))
-                futs.append(wpool.submit(fo.write, raw.reshape(-1)))
-                if len(futs) > 2:
-                    futs[-3].result()   # at most 3 blocks wait for the disk
-            wpool.shutdown(wait=True)
-            for f in futs:
-                f.result()
+                bv = b.view(np.uint8).reshape(m, rb)
+                pb = pw.view(np.uint8).reshape(m, 4)
+                e = np.linspace(0, m, threads + 1).astype(np.int64)
+                list(pool.map(lambda k: _glue(bv[e[k]:e[k + 1]], segs, raw[e[k]:e[k + 1]],
+                                              pred[e[k]:e[k + 1]], pb[e[k]:e[k + 1]]), range(threads)))
+                writes.append(wr.submit(fo.write, raw.reshape(-1)))
+                while len(writes) > 3:
+                    writes.popleft().result()
+            while writes:
+                writes.popleft().result()
         os.replace(part, out_path)
     except BaseException:
-        wpool.shutdown(wait=False)
         if os.path.exists(part):
             os.remove(part)
         raise
     finally:
         pool.shutdown()
+        io.shutdown()
+        wr.shutdown()
     return skipped, wood
 
 
 def predict_plot(path, out_path, model, device, spacing=0.02, rotations=2, points_per_batch=32768,
-                 no_refl=False, is_wood=0.5, threads=None, block=4_000_000):
+                 no_refl=False, is_wood=0.5, threads=None, block=4_000_000, info=None):
     """Predict one plot: read, thin, cut, run the network, write one PLY.
-    Returns a dict with points, kept cells, slots, seconds for read, network and write, wood share, skipped."""
+    Cutting, batching and the network run as a pipeline of background threads.
+    info: optional function for short messages (e.g. print).
+    Returns a dict with points, kept cells, slots, seconds for read, network and write, wood share, skipped, refl."""
     from src.trainer import _resolve_amp_config
 
     device = torch.device(device)
@@ -908,6 +1063,7 @@ def predict_plot(path, out_path, model, device, spacing=0.02, rotations=2, point
     if hasattr(model, 'eval'):
         model.eval()
     amp, adt, _ = _resolve_amp_config(device, 'auto')
+    cuda = device.type == 'cuda'
 
     t0 = time.perf_counter()
     src = _source(path, block)
@@ -921,45 +1077,42 @@ def predict_plot(path, out_path, model, device, spacing=0.02, rotations=2, point
         total += L[l]['n']
     G = np.zeros(total, np.float32)
     T = np.zeros(total, np.uint8)
+    if info is not None and not th['refl']:
+        info('  no reflectance in this plot: the result is based on shape alone')
     t1 = time.perf_counter()
 
-    angles = _angles(rotations)
-    S = max(1, points_per_batch // CAP)
-    pool = ThreadPoolExecutor(2)
-    pending = deque()
-    nxt = 0
-    queue = []
+    ctx = dict(device=device, amp=amp, adt=adt, spacing=spacing, base=base, cuda=cuda,
+               angles=_angles(rotations), state=dict(S=max(1, points_per_batch // CAP)))
+    stop = threading.Event()
+    errs = []
+    slot_q = queue.Queue(2)     # at most 2 layers ahead
+    batch_q = queue.Queue(3)    # at most 3 batches ahead
+    ths = [_start(_cut, (L, layers, spacing, slot_q, stop), stop, errs),
+           _start(_batch, (slot_q, batch_q, base, spacing, ctx['state'], cuda, stop, errs), stop, errs)]
+    inflight = deque()
     nslots = 0
-    bar = tqdm(total=0, unit='slot', desc='Predict')
+    bar = tqdm(unit='slot', desc='Predict')
     try:
-        while nxt < len(layers) or pending:
-            while nxt < len(layers) and len(pending) < 2:
-                l = layers[nxt]
-                nxt += 1
-                pending.append((l, pool.submit(_layer_slots, L, l, spacing)))
-            l, fut = pending.popleft()
-            z = fut.result()
-            used = (z['cube'] >= 0).sum(1)
-            nslots += len(used)
-            bar.total += len(used)
-            bar.refresh()
-            for s in range(len(used)):
-                queue.append((l, z, s, int(used[s])))
-            while len(queue) >= S:
-                _run(model, queue[:S], base, spacing, G, T, angles, device, amp, adt)
-                bar.update(S)
-                queue = queue[S:]
-        if queue:
-            _run(model, queue, base, spacing, G, T, angles, device, amp, adt)
-            bar.update(len(queue))
+        while True:
+            bt = _get(batch_q, stop, errs)
+            if bt is _END:
+                break
+            for part, vals in _answers(model, bt, ctx):
+                _store(part, vals, G, T, cuda, inflight)
+            nslots += len(bt['slots'])
+            bar.update(len(bt['slots']))
+        while inflight:
+            _done(inflight.popleft(), G)
     finally:
-        pool.shutdown()
+        stop.set()
+        for t in ths:
+            t.join()
         bar.close()
-    t2 = time.perf_counter()
     if (T != 1).any():
         raise RuntimeError(f'{int((T != 1).sum())} kept cells were not answered exactly once')
+    t2 = time.perf_counter()
 
     skipped, wood = _write(src, out_path, L, th['origin'], base, G, spacing, is_wood, block, threads)
     t3 = time.perf_counter()
     return dict(points=src['n'], kept=total, slots=nslots, read_s=t1 - t0, net_s=t2 - t1,
-                write_s=t3 - t2, wood=wood / max(1, src['n']), skipped=skipped)
+                write_s=t3 - t2, wood=wood / max(1, src['n']), skipped=skipped, refl=th['refl'])

@@ -73,11 +73,14 @@ def main():
         out = os.path.join(os.path.dirname(os.path.abspath(f)), base)
         st = predict_plot(f, out, model, device, spacing=args.spacing, rotations=args.rotations,
                           points_per_batch=ppb, no_refl=args.no_refl, is_wood=args.is_wood,
-                          threads=args.num_procs if args.num_procs > 0 else None)
+                          threads=args.num_procs if args.num_procs > 0 else None, info=print)
+        total = st['read_s'] + st['net_s'] + st['write_s']
         print(f"{os.path.basename(f)}: {st['points']:,} points, {st['kept']:,} cells kept, "
               f"{st['skipped']:,} skipped, wood {100 * st['wood']:.1f}% of points")
-        print(f"  read {st['read_s']:.2f} s | network+dicing {st['net_s']:.2f} s | "
-              f"write {st['write_s']:.2f} s | output {out}")
+        print(f"  read {st['read_s']:.2f} s | cut and network {st['net_s']:.2f} s | "
+              f"write {st['write_s']:.2f} s | total {total:.2f} s | "
+              f"{st['points'] / max(total, 1e-9):,.0f} points/s")
+        print(f"  output {out}")
 
 
 if __name__ == '__main__':

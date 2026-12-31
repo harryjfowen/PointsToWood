@@ -153,8 +153,8 @@ def write_pcd(df, path, binary=True):
 Read and Write functions-------------------------------------------------------------------------------------------------------------
 '''
 
-def load_file(filename, additional_headers=False, verbose=False):
-    
+def load_file(filename, additional_headers=False, verbose=False, all_dims=False):
+
     file_extension = os.path.splitext(filename)[1]
     headers = ['x', 'y', 'z']
 
@@ -165,6 +165,16 @@ def load_file(filename, additional_headers=False, verbose=False):
         inFile = laspy.read(filename)
         pc = np.vstack((inFile.x, inFile.y, inFile.z))
         pc = pd.DataFrame(data=pc.T, columns=['x', 'y', 'z'])
+        if all_dims:
+            # every other dimension: intensity, classification, extra dims (e.g. reflectance)
+            # an all-zero intensity is treated as no reflectance and left out
+            for nm in inFile.point_format.dimension_names:
+                if nm in ('X', 'Y', 'Z'):
+                    continue
+                v = np.asarray(inFile[nm])
+                if nm == 'intensity' and not v.any():
+                    continue
+                pc[nm] = v
 
     elif file_extension == '.ply':
         pc = read_ply(filename)
