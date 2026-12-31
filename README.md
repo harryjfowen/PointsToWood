@@ -24,152 +24,80 @@ For the implementation described in the preprint, see the `version1.0-paper` bra
 ## Quick Start
 
 ```bash
-cd pointstowood
 python predict.py your_plot.ply
 ```
 
-Output: `your_plot-ptw.ply` beside the input, with all input columns plus `prediction` (0 = leaf, 1 = wood) and `pwood` (0.0–1.0). The whole plot is processed in one pass; no files are written in between.
+Output: `your_plot-ptw.ply` beside the input, with all input columns plus `prediction` (0 = leaf, 1 = wood) and `pwood` (0.0–1.0). The whole plot is processed in one pass.
+
+Version 3.0 has not been trained yet, so no weights are shipped: train a model first (below). Models from version 2.0 do not load here; they stay on the `version2.0` branch.
 
 ---
 
 ## Installation
 
-**Requirements:** Linux, CUDA 12.9, NVIDIA driver 570+, conda/mamba
+**Requirements:** Linux, CUDA 12.9 for GPU training, conda or mamba. Prediction also runs on a CPU.
 
 ```bash
-bash pointstowood/install.sh
+bash install.sh
 conda activate ptw
 ```
 
-The script creates a `ptw` conda environment with Python 3.11, PyTorch 2.8.0, and all PyG extensions.
+The script creates a `ptw` conda environment with Python 3.11, PyTorch, NVIDIA Warp and the packages in `install.sh`. `wandb` is optional (for `train.py --wandb`).
 
 ---
 
-## Model Weights (Git LFS)
+## Prediction
 
 ```bash
-# Install Git LFS if needed
-sudo apt-get install git-lfs
-git lfs install
-
-# Pull weights after cloning
-git lfs pull
+python predict.py plot.ply                         # model/ptw3.pth, results beside the input
+python predict.py plot1.ply plot2.ply --out results
 ```
 
-| File | Description |
-|---|---|
-| `model/h4mcc-eu.pth` | EU teacher model (default, ~20M params) |
-| `model/h4mcc-finland.pth` | Distilled — Finnish forest (~1M params) |
-| `model/h4mcc-poland.pth` | Distilled — Polish forest (~1M params) |
-| `model/h4mcc-spain.pth` | Distilled — Spanish forest (~1M params) |
+| Option | Default | Meaning |
+|---|---|---|
+| `--model` | `model/ptw3.pth` | checkpoint |
+| `--out` | beside each input | folder for the results |
+| `--points` | 32768 | points per network batch (raise it on a large GPU) |
+| `--no-reflectance` | off | ignore reflectance |
+| `--threshold` | 0.5 | wood threshold on `pwood` |
 
----
-
-## Inference
-
-```bash
-# Default (EU teacher)
-python predict.py your_plot.ply
-
-# Biome-specific model
-python predict.py your_plot.ply --region finland
-
-# Geometry only (no reflectance)
-python predict.py your_plot.ply --no-refl
-
-# Several plots at once
-python predict.py plot1.ply plot2.ply
-```
-
-Key options:
-
-```
---region eu|finland|poland|spain  biome model (default eu)
---model NAME_OR_PATH              checkpoint in model/, or a path to a checkpoint
---spacing 0.02                    cell size in metres (one brightest return per cell)
---rotations 2                     rotations about z to average (alias --tta)
---no-refl                         ignore reflectance
---is-wood 0.5                     wood threshold on pwood
---points-per-batch 0              points per network batch (0 = default)
---num-procs -1                    CPU threads (-1 = all)
-```
-
-Each plot is read in blocks and cut into 1 m cubes with a 16 cm margin, so a whole plot needs no tiling options. Cutting, batching and the network run as a pipeline, and the end of each run prints the time per step and the points per second. If a model file is a Git LFS placeholder, run `git lfs pull`.
-
-LAS and LAZ input: reflectance comes from an extra dimension whose name contains `refl`, or else from `intensity` (an all-zero intensity counts as no reflectance). Other dimensions, such as `classification`, are kept in the output, which is always a PLY. If a plot has no reflectance, predict.py says that the result is based on shape alone.
+Each plot is read in blocks and thinned to its brightest return per 2 cm cell. LAS and LAZ files are read too: reflectance comes from an extra dimension whose name contains `refl`, else from `intensity` (an all-zero intensity counts as no reflectance). The output is always a PLY. If a plot has no reflectance, predict.py says that the result is based on shape alone. The run prints the time of each step and the points per second.
 
 ---
 
 ## Training
 
-### 1. Prepare data
-
-Split raw `.ply` files into train/test/eval along the x-axis:
+Put the plots in three folders as `.ply` files: `data/train/` and `data/test/` (both need a label column) and `data/eval/` (may be empty). No preprocessing step is needed.
 
 ```bash
-python split_ply.py /path/to/plots/ --prefix fin --output data/
+python train.py --name ptw3 --epochs 300 --points 32768 --accumulate 8 --lr 1e-3
+python train.py --name ptw3 --resume            # carry on after a stop
 ```
 
-Files are named by region prefix (`fin`, `spa`, `pol`, `gbr`, etc.) and written to `data/train/`, `data/test/`, `data/eval/`.
+Options: `--name` (default `ptw3`), `--epochs` (300), `--points` (points per batch, 32768), `--accumulate` (batches per optimiser step, 8), `--lr` (1e-3), `--resume`, `--wandb`.
 
-### 2. Train
+Each epoch the test plots are scored (wood IoU, precision and recall, with and without reflectance). The best model by mean wood IoU is saved to `model/<name>.pth`; `model/<name>-last.pth` holds the state to resume from. Every 10 epochs and at the end, the eval plots are predicted into `results/<name>/`, and one CSV line per epoch is written there too.
+
+One full batch needs roughly 8 GB for training (measured on a CPU in 16 bit), so a 16 GB GPU should do. Time your own card first; the script also shows whether `torch.compile` would help:
 
 ```bash
-# EU model (all European data)
-python train.py --region eu --preprocess --device cuda
-
-# Single biome
-python train.py --region fin --preprocess --device cuda
+python tests/speed.py data/train/some_plot.ply
 ```
 
----
-
-## Knowledge Distillation
-
-Distil a lightweight biome-specific student from the EU teacher:
-
-```bash
-python distill.py --region fin --preprocess --teacher-model h4mcc-eu.pth
-```
+If the GPU runs out of memory, lower `--points` (for example to 16384): the cubes are then cut smaller too.
 
 ---
 
-## Architecture
+## How It Works
 
-A 3-stage encoder-decoder with a custom anisotropic convolution operator. LiDAR reflectance acts as a spatial modulator — weighting geometric neighbour contributions based on material properties rather than being treated as a flat input feature. The model falls back to geometry alone when reflectance is absent.
-
-New models use fixed-radius neighbourhoods (KPConv-style): each stage takes up to 32 points within a radius of 2.5 cell sizes, with true distances and the number of points found, and `point_norm` normalises each point on its own, so predictions do not depend on which other cubes share a batch. Checkpoints store these settings; checkpoints without them run the original k-NN network unchanged. Two further settings exist but are off: `spread` (neighbours picked evenly over the radius) and `drop_prob` (random point dropping in training).
-
-Four switchable parts sit on top of the radius mode. They are on by default in `train.py` and off for checkpoints without them. `steer` lets reflectance steer the gathering: three learned strengths (bright, even, dim) weight each neighbour, and a 23-value summary of brightness-weighted direction tensors replaces the old contrast tensors. `follow` uses those bright-direction tensors to weight the neighbour mixing, so mixing follows bright chains; it needs `steer`. `loops` runs the middle stage's block list several times with weights shared across loops, each loop with its own learned offset. `fine` gives the last decoder step a small per-point feature (offset from the focal point, reflectance and its difference), so points in one 3.2 cm cell can get different answers. Each part raises an error if used without radius mode.
-
-Supervision uses a multi-scale contrastive boundary loss at every encoder stage and a cyclical focal loss schedule (0 → peak → 0 over training) to stabilise early gradients while focusing on hard boundary points mid-training. Decoder unpooling uses encoder cluster indices rather than k-NN interpolation.
-
-Student models use the same architecture compressed by channel width and block depth, trained via knowledge distillation from the teacher.
-
----
-
-## Evaluation Metric — H4-MCC
-
-Models are selected and compared using **H4-MCC**: the harmonic mean of Matthews Correlation Coefficient (MCC) across four conditions:
-
-| Condition | Description |
-|---|---|
-| Pure + reflectance | Unambiguous voxels, full sensor data |
-| Edge + reflectance | Wood/leaf boundary voxels, full sensor data |
-| Pure + geometry | Unambiguous voxels, XYZ only |
-| Edge + geometry | Wood/leaf boundary voxels, XYZ only |
-
-MCC is preferred over F1 because it accounts for both wood and leaf errors — F1 ignores true negatives and can appear high even when leaf classification is poor. The harmonic mean across all four conditions means a model must perform well in every setting: strong reflectance performance cannot mask failure on geometry-only inputs, and easy voxels cannot hide poor boundary classification.
-
----
-
-## Region Prefixes
-
-| `--region` | Data used |
-|---|---|
-| `eu` | All European prefixes |
-| `global` | All files in pool |
-| `fin` / `spa` / `pol` / ... | That prefix only |
+1. Thinning: the brightest return in each 2 cm cell is kept.
+2. Cutting: the plot is cut into 2 m cubes, halved where they hold more than 32,768 points, with a 16 cm margin. The margin gives context; every point is answered exactly once.
+3. Scales: the network works on cells of 3.2, 5.2 and 8.5 cm (0.02 m times 1.618 per level). Neighbours are all points within 2.5 cells, found exactly with a hash grid (NVIDIA Warp); features are gathered from the nearest 32.
+4. Reflectance: values are turned into a rank within the plot (-1 to 1). The rank steers which neighbours are gathered and the directions they are weighted by.
+5. Following: features are passed on between neighbouring cells along the local bright line (half the channels) and the local dim line (the other half), so a scanner with inverted brightness still works. The decoder does the same once at 5.2 and 3.2 cm, so the wider view travels along a twig instead of filling a box.
+6. Loops and fine step: the blocks of the 5.2 cm stage run four times with shared weights and a learned offset per loop; a last step at 2 cm gives each point its own answer.
+7. Decoder and norms: features are copied back cell by cell; every norm acts on one point alone, so a cube's answer never depends on the other cubes in the batch.
+8. Loss: binary cross entropy on core points, a Lovász overlap term for the wood class, and a contrastive boundary term (weight 0.1) at the 2 cm point, 3.2 cm and 5.2 cm levels.
 
 ---
 

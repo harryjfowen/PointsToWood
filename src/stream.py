@@ -1,9 +1,8 @@
-"""Whole-plot prediction in one streaming pass.
+"""Whole-plot prediction in one streaming pass: read, thin, cut, run the network, write.
 
-A plot is read in blocks and thinned to the brightest return per cell.
-Cells are cut into 1 m cubes (50 cells, 8 cells of margin) and packed into
-slots of 16384 points. Numba does the per-point work; Python only loops
-over blocks, layers and batches.
+A plot is read in blocks and thinned to the brightest return per 2 cm cell. Cells are cut
+into 2 m cubes with a 16 cm margin and packed into slots of 32768 points. Background threads
+read ahead, cut layers and build batches; the main thread runs the network and stores answers.
 """
 import math
 import os
@@ -21,25 +20,38 @@ from tqdm.auto import tqdm
 
 from src.io import load_file
 
-J = dict(nogil=True, cache=True, boundscheck=False)
-CAP = 16384          # points per slot (= per cube capacity)
-CORE = 50            # cells per cube side: 1 m at 2 cm
-MARGIN = 8           # cells of margin: 16 cm at 2 cm
-YB, ZB = 17, 13      # cell key = x-in-layer | y | z
+SPACING = 0.02           # cell size, metres
+INV = 1.0 / SPACING
+CORE = 100               # cells per cube side: 2 m
+MARGIN = 8               # cells of margin: 16 cm
+CAP = 32768              # points per slot, and most points in one cube
+BLOCK = 4_000_000        # points read per block
+TURNS = (0.0, math.radians(16.23))   # the network averages over these turns about z
+THREADS = os.cpu_count() or 1
+YB, ZB = 17, 13          # cell key = x-in-layer | y | z
 YO, ZO = 1 << 16, 1 << 12
-NBIN = 1 << 20       # reflectance histogram bins (top 20 bits of the sortable float32 key)
-
+NBIN = 1 << 20           # reflectance histogram bins (top 20 bits of the sortable float32 key)
 PLY_TYPES = {'char': 'i1', 'int8': 'i1', 'uchar': 'u1', 'uint8': 'u1',
              'short': 'i2', 'int16': 'i2', 'ushort': 'u2', 'uint16': 'u2',
              'int': 'i4', 'int32': 'i4', 'uint': 'u4', 'uint32': 'u4',
              'float': 'f4', 'float32': 'f4', 'double': 'f8', 'float64': 'f8'}
+J = dict(nogil=True, cache=True, boundscheck=False)
+END = object()           # end of a stream between the background threads
+
+
+def amp_for(device):
+    """Autocast settings: bf16 on a GPU that has it, fp16 on other GPUs, off on the CPU."""
+    if torch.device(device).type != 'cuda':
+        return False, torch.float32
+    return True, (torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False)
+                  else torch.float16)
 
 
 # ---------------------------------------------------------------- numba kernels
 
 @njit(**J)
 def _cells(x, y, z, o, inv, core, key, lay, s, e):
-    """Cell key and layer (cell x // core) of points s..e-1. Returns 1 + index of a bad point, or 0."""
+    """Cell key and layer of points s..e-1. Returns 1 + index of a bad point, or 0."""
     for i in range(s, e):
         a = int(np.floor((x[i] - o[0]) * inv))
         b = int(np.floor((y[i] - o[1]) * inv))
@@ -335,7 +347,7 @@ def _pack(cnt, cap):
 
 
 @njit(**J)
-def _fill(lst, ptr, box, slot, at, ns, cap, P, R, cx, cy, cz, x0, sp, pos, refl, idx, cube):
+def _fill(lst, ptr, box, slot, at, P, R, cx, cy, cz, x0, sp, pos, refl, idx, cube):
     """Write cube points into slots, relative to each cube centre. idx = layer-local index for core points, else -1."""
     idx[:] = -1
     cube[:] = -1
@@ -370,18 +382,18 @@ def _runs(c):
     return out, k + 1
 
 
-@njit(**J)
-def _radius(pos, bid, sf):
-    """Largest distance from the cube centre per cube."""
-    for i in range(len(bid)):
-        d = math.sqrt(float(pos[i, 0]) ** 2 + float(pos[i, 1]) ** 2 + float(pos[i, 2]) ** 2)
-        if d > sf[bid[i]]:
-            sf[bid[i]] = d
+@njit(inline='always')
+def _bin(b):
+    """Histogram bin of a float32 bit pattern (its sortable key, top 20 bits)."""
+    if b == 0x80000000:
+        b = 0
+    k = (~b) & 0xFFFFFFFF if b & 0x80000000 else b | 0x80000000
+    return k >> 12
 
 
 @njit(**J)
 def _hist(r, bits, hist):
-    """Count finite values per sortable-key bin. Returns count, min and max of the finite values."""
+    """Count finite values per bin. Returns count, min and max of the finite values."""
     n = 0
     lo = np.inf
     hi = -np.inf
@@ -394,13 +406,7 @@ def _hist(r, bits, hist):
             lo = v
         if v > hi:
             hi = v
-        if b == 0x80000000:
-            b = 0
-        if b & 0x80000000:
-            k = (~b) & 0xFFFFFFFF
-        else:
-            k = b | 0x80000000
-        hist[k >> 12] += 1
+        hist[_bin(b)] += 1
         n += 1
     return n, lo, hi
 
@@ -410,16 +416,7 @@ def _rank_of(bits, lut, out):
     """Average rank of each value's bin. Non-finite values get 0."""
     for i in range(len(bits)):
         b = np.int64(bits[i])
-        if (b & 0x7F800000) == 0x7F800000:
-            out[i] = 0.0
-            continue
-        if b == 0x80000000:
-            b = 0
-        if b & 0x80000000:
-            k = (~b) & 0xFFFFFFFF
-        else:
-            k = b | 0x80000000
-        out[i] = lut[k >> 12]
+        out[i] = 0.0 if (b & 0x7F800000) == 0x7F800000 else lut[_bin(b)]
 
 
 @njit(**J)
@@ -479,7 +476,7 @@ def _ply_header(path):
 
 
 def _roles(names):
-    """Which columns hold x, y, z, reflectance and label (naming as preprocess_point_cloud_data)."""
+    """Which columns hold x, y, z, reflectance and label. An extra 'refl' column wins over intensity."""
     clean = [nm.lower().replace('scalar_', '') for nm in names]
 
     def find(test):
@@ -492,7 +489,6 @@ def _roles(names):
     if None in xyz:
         raise ValueError(f'point cloud needs x, y and z columns, found: {names}')
     label = find(lambda c: 'label' in c) or find(lambda c: 'truth' in c)
-    # an extra 'refl' dimension wins over the standard intensity
     refl = find(lambda c: 'refl' in c) or find(lambda c: 'intensity' in c)
     return dict(x=xyz[0], y=xyz[1], z=xyz[2], refl=refl, label=label)
 
@@ -522,8 +518,8 @@ def _source(path, block):
 
         return dict(n=n, dt=dt, props=props, comments=comments, roles=_roles([p[0] for p in props]), load=load)
 
-    # any other format: load the table in memory, then use the same code
-    df, _ = load_file(path, additional_headers=True, all_dims=True)
+    # any other format (LAS, LAZ, PCD, ASCII PLY): load the table in memory, then use the same code
+    df = load_file(path)
     names = [str(c) for c in df.columns]
     dt = np.dtype([(nm, '<f8') for nm in names])
     arr = np.empty(len(df), dt)
@@ -540,6 +536,17 @@ def _xyz(b, roles):
         v = b[nm]
         out.append(v if v.dtype.kind == 'f' else v.astype(np.float64))
     return out
+
+
+def _refl_block(b, roles, no_refl, m):
+    """Reflectance of a block as a new float32 array; non-finite values become -inf."""
+    if no_refl or roles['refl'] is None:
+        return np.zeros(m, np.float32)
+    r = np.array(b[roles['refl']], np.float32)   # always a copy: the block may be a view of the input
+    bad = ~np.isfinite(r)
+    if bad.any():
+        r[bad] = -np.inf
+    return r
 
 
 # ---------------------------------------------------------------- thinning and ranks
@@ -567,14 +574,13 @@ def _add(st, od, key, x, y, z, r, lab, o):
     st['n'] = _insert(od, key, x, y, z, r, lab, o, st['tab'], st['sh'], st['K'], st['P'], st['R'], st['Lb'], st['n'])
 
 
-def _cells_block(pool, threads, x, y, z, origin, inv):
+def _cells_block(pool, x, y, z, origin):
     """Cell keys of a block, and its layers as (first layer, order, group starts)."""
     m = len(x)
     key = np.empty(m, np.int64)
     lay = np.empty(m, np.int32)
-    e = np.linspace(0, m, threads + 1).astype(np.int64)
-    errs = list(pool.map(lambda k: _cells(x, y, z, origin, inv, CORE, key, lay, e[k], e[k + 1]),
-                         range(threads)))
+    e = np.linspace(0, m, THREADS + 1).astype(np.int64)
+    errs = list(pool.map(lambda k: _cells(x, y, z, origin, INV, CORE, key, lay, e[k], e[k + 1]), range(THREADS)))
     if any(errs):
         raise ValueError('plot too large for the cell numbers (coordinates span too far)')
     lo = int(lay.min())
@@ -591,24 +597,12 @@ def _rank_table(hist, n, vmin, vmax):
     return (avg / (n - 1) * 2.0 - 1.0).astype(np.float32)
 
 
-def _refl_block(b, roles, no_refl, m):
-    """Reflectance of a block as a new float32 array; non-finite values become -inf."""
-    if no_refl or roles['refl'] is None:
-        return np.zeros(m, np.float32)
-    r = np.array(b[roles['refl']], np.float32)   # always a copy: the block may be a view of the input
-    bad = ~np.isfinite(r)
-    if bad.any():
-        r[bad] = -np.inf
-    return r
-
-
-def _thin(src, spacing, no_refl, threads, block):
+def _thin(src, no_refl, block):
     """Read the plot in blocks, keep the brightest return per cell, then turn reflectance into rank values.
     Reflectance is ranked over all points with finite coordinates and finite reflectance."""
     roles = src['roles']
     n = src['n']
-    inv = 1.0 / spacing
-    pool = ThreadPoolExecutor(threads)
+    pool = ThreadPoolExecutor(THREADS)
     io = ThreadPoolExecutor(1)
     L = {}
     hist = np.zeros(NBIN, np.int64)
@@ -638,7 +632,7 @@ def _thin(src, spacing, no_refl, threads, block):
                 nfin += k
                 vmin = min(vmin, lo_)
                 vmax = max(vmax, hi_)
-            key, lo, od, c = _cells_block(pool, threads, x, y, z, origin, inv)
+            key, lo, od, c = _cells_block(pool, x, y, z, origin)
             jobs = [(lo + k, od[c[k]:c[k + 1]]) for k in range(len(c) - 1) if c[k + 1] > c[k]]
             for l, _ in jobs:
                 L.setdefault(l, _new_layer())
@@ -657,10 +651,10 @@ def _thin(src, spacing, no_refl, threads, block):
     return dict(L=L, origin=origin, skipped=skipped, refl=bool(has_refl))
 
 
-def read_plot(path, spacing=0.02, no_refl=False, threads=None, block=4_000_000):
+def read_plot(path, no_refl=False):
     """Thinned cells of a plot as numpy arrays (no network). Used for training."""
-    src = _source(path, block)
-    th = _thin(src, spacing, no_refl, threads or os.cpu_count() or 1, block)
+    src = _source(path, BLOCK)
+    th = _thin(src, no_refl, BLOCK)
     cells, xyz, refl, lab = [], [], [], []
     for l in sorted(th['L']):
         st = th['L'][l]
@@ -674,13 +668,14 @@ def read_plot(path, spacing=0.02, no_refl=False, threads=None, block=4_000_000):
         refl.append(st['R'][:n])
         lab.append(st['Lb'][:n])
     if not cells:
-        cells, xyz, refl, lab = [np.zeros((0, 3), np.int32)], [np.zeros((0, 3), np.float32)], [np.zeros(0, np.float32)], [np.zeros(0, np.float32)]
+        cells, xyz, refl, lab = [np.zeros((0, 3), np.int32)], [np.zeros((0, 3), np.float32)], \
+            [np.zeros(0, np.float32)], [np.zeros(0, np.float32)]
     return dict(cell=np.concatenate(cells), xyz=np.concatenate(xyz), origin=th['origin'],
                 refl=np.concatenate(refl),
                 label=np.concatenate(lab) if src['roles']['label'] else None)
 
 
-def cut_cubes(cell, offset=(0, 0, 0), core=CORE, margin=MARGIN, capacity=CAP):
+def cut_cubes(cell, offset=(0, 0, 0), capacity=CAP):
     """Cubes of a small plot held in memory.
     Returns point (indices into cell), ptr (starts, len C+1), is_core (per entry) and box (C x 6 cell bounds)."""
     cell = np.asarray(cell)
@@ -691,7 +686,7 @@ def cut_cubes(cell, offset=(0, 0, 0), core=CORE, margin=MARGIN, capacity=CAP):
     xs = [np.ascontiguousarray(cell[:, i], np.float64) for i in range(3)]
     key = np.empty(n, np.int64)
     lay = np.empty(n, np.int32)
-    if _cells(xs[0], xs[1], xs[2], o, 1.0, core, key, lay, 0, n):
+    if _cells(xs[0], xs[1], xs[2], o, 1.0, CORE, key, lay, 0, n):
         raise ValueError('cell coordinates out of range')
     lo = int(lay.min())
     od, c = _split(lay, lo, int(lay.max()) - lo + 1)
@@ -704,12 +699,12 @@ def cut_cubes(cell, offset=(0, 0, 0), core=CORE, margin=MARGIN, capacity=CAP):
         parts = [(od[c[k]:c[k + 1]], 0)]
         if k > 0 and c[k] > c[k - 1]:
             prev = od[c[k - 1]:c[k]]
-            q = _near(key[prev], len(prev), core - margin, core)
-            parts.append((prev[q], -core))
+            q = _near(key[prev], len(prev), CORE - MARGIN, CORE)
+            parts.append((prev[q], -CORE))
         if k + 1 < nl and c[k + 2] > c[k + 1]:
             nxt = od[c[k + 1]:c[k + 2]]
-            q = _near(key[nxt], len(nxt), 0, margin)
-            parts.append((nxt[q], core))
+            q = _near(key[nxt], len(nxt), 0, MARGIN)
+            parts.append((nxt[q], CORE))
         idx = np.concatenate([p for p, _ in parts])
         C = np.empty((3, len(idx)), np.int32)
         a = 0
@@ -717,14 +712,14 @@ def cut_cubes(cell, offset=(0, 0, 0), core=CORE, margin=MARGIN, capacity=CAP):
             m = len(p)
             _unkey(key[p], d, C[0, a:a + m], C[1, a:a + m], C[2, a:a + m])
             a += m
-        lst, ptr, box = _dice(C[0], C[1], C[2], core, margin, capacity)
+        lst, ptr, box = _dice(C[0], C[1], C[2], CORE, MARGIN, capacity)
         pts.append(idx[lst].astype(np.int64))
         flags.append(_core_flags(lst, ptr, box, C[0], C[1], C[2]))
         ptrs.append(ptr[1:] + total)
         total += len(lst)
         bx = box.astype(np.int64)
         l = lo + k
-        bx[:, 0:2] += l * core + int(o[0])
+        bx[:, 0:2] += l * CORE + int(o[0])
         bx[:, 2:4] += int(o[1])
         bx[:, 4:6] += int(o[2])
         boxes.append(bx)
@@ -733,18 +728,71 @@ def cut_cubes(cell, offset=(0, 0, 0), core=CORE, margin=MARGIN, capacity=CAP):
     return point, ptr, np.concatenate(flags), np.concatenate(boxes)
 
 
+# ---------------------------------------------------------------- pipeline
+
+class _Stop(Exception):
+    """Raised in a background thread when the pipeline is stopped."""
+
+
+class Pipe:
+    """Background threads with one stop flag. An error in a thread is kept, stops the pipeline and
+    is raised by the next get() in the caller. Queues are bounded: put() and get() poll the flag."""
+
+    def __init__(self):
+        self.stop = threading.Event()
+        self.errs = []
+        self.threads = []
+
+    def start(self, fn, *args):
+        def body():
+            try:
+                fn(self, *args)
+            except _Stop:
+                pass
+            except BaseException as e:
+                self.errs.append(e)
+                self.stop.set()
+        t = threading.Thread(target=body, daemon=True)
+        t.start()
+        self.threads.append(t)
+
+    def put(self, q, item):
+        while True:
+            if self.stop.is_set():
+                raise _Stop()
+            try:
+                q.put(item, timeout=0.05)
+                return
+            except queue.Full:
+                pass
+
+    def get(self, q):
+        while True:
+            if self.errs:
+                raise self.errs[0]
+            if self.stop.is_set():
+                raise _Stop()
+            try:
+                return q.get(timeout=0.05)
+            except queue.Empty:
+                pass
+
+    def close(self):
+        self.stop.set()
+        for t in self.threads:
+            t.join()
+
+
+def _free(st):
+    """Drop points and brightness of a layer. Its keys and hash table stay for the writing."""
+    st['P'] = np.empty((0, 3), np.float32)
+    st['R'] = np.empty(0, np.float32)
+    st['Lb'] = np.empty(0, np.float32)
+
+
 # ---------------------------------------------------------------- network pass
 
-def _angles(n):
-    """Rotations about z, as in src/predicter.py."""
-    if n <= 1:
-        return [0.0]
-    if n == 2:
-        return [0.0, math.radians(16.23)]
-    return [2.0 * math.pi * i / n for i in range(n)]
-
-
-def _layer_slots(L, l, sp):
+def _layer_slots(L, l):
     """Dice one layer: its own cells plus the margins of both neighbours, packed into slots."""
     A = L[l]
     n = A['n']
@@ -770,64 +818,12 @@ def _layer_slots(L, l, sp):
     slot, at, ns = _pack(np.diff(ptr), CAP)
     z = dict(pos=np.empty((ns, CAP, 3), np.float32), refl=np.empty((ns, CAP), np.float32),
              idx=np.empty((ns, CAP), np.int32), cube=np.empty((ns, CAP), np.int32))
-    _fill(lst, ptr, box, slot, at, ns, CAP, P, R, C[0], C[1], C[2], l * CORE, sp,
+    _fill(lst, ptr, box, slot, at, P, R, C[0], C[1], C[2], l * CORE, SPACING,
           z['pos'], z['refl'], z['idx'], z['cube'])
     return z
 
 
-_END = object()      # end-of-stream mark between the background threads
-
-
-class _Stopped(Exception):
-    """Raised in a background thread when the main thread has stopped the pipeline."""
-
-
-def _put(q, item, stop):
-    while True:
-        if stop.is_set():
-            raise _Stopped()
-        try:
-            q.put(item, timeout=0.05)
-            return
-        except queue.Full:
-            pass
-
-
-def _get(q, stop, errs):
-    while True:
-        if errs:
-            raise errs[0]
-        if stop.is_set():
-            raise _Stopped()
-        try:
-            return q.get(timeout=0.05)
-        except queue.Empty:
-            pass
-
-
-def _start(fn, args, stop, errs):
-    """Run fn in a background thread. An error is kept in errs and stops the pipeline."""
-    def body():
-        try:
-            fn(*args)
-        except _Stopped:
-            pass
-        except BaseException as e:
-            errs.append(e)
-            stop.set()
-    t = threading.Thread(target=body, daemon=True)
-    t.start()
-    return t
-
-
-def _free(st):
-    """Drop points and brightness of a layer. Its keys and hash table stay for the writing."""
-    st['P'] = np.empty((0, 3), np.float32)
-    st['R'] = np.empty(0, np.float32)
-    st['Lb'] = np.empty(0, np.float32)
-
-
-def _cut(L, layers, spacing, out, stop):
+def _cut(pipe, L, layers, out):
     """Background: slice layers, at most 2 ahead. A layer's points are freed once no later layer needs them."""
     pool = ThreadPoolExecutor(2)
     pending = deque()
@@ -835,107 +831,101 @@ def _cut(L, layers, spacing, out, stop):
     try:
         while nxt < len(layers) or pending:
             while nxt < len(layers) and len(pending) < 2:
-                pending.append((nxt, pool.submit(_layer_slots, L, layers[nxt], spacing)))
+                pending.append((nxt, pool.submit(_layer_slots, L, layers[nxt])))
                 nxt += 1
             i, fut = pending.popleft()
             z = fut.result()
             if i >= 1:
                 _free(L[layers[i - 1]])   # layers[i] has used its margin; no later layer needs layers[i-1]
-            _put(out, (layers[i], z, (z['cube'] >= 0).sum(1)), stop)
-        _put(out, _END, stop)
+            pipe.put(out, (layers[i], z, (z['cube'] >= 0).sum(1)))
+        pipe.put(out, END)
     finally:
         pool.shutdown(wait=True)
 
 
-def _build(slots, base, spacing, cuda):
-    """Everything before the network for a list of slots (layer, slot dict, slot number, points used):
-    points, cube numbers, radii and core indices. Pinned memory on CUDA."""
-    pos_p, refl_p, bid_p, cpos_p, cg_p = [], [], [], [], []
+def _build(slots, base, cuda):
+    """Batch for a list of slots (layer, slot dict, slot number, points used): points, reflectance,
+    cube numbers, and the core points with their answer positions. Pinned memory on CUDA."""
+    pos_p, ref_p, bat_p, cpos_p, cg_p = [], [], [], [], []
     nb = 0
     nc = 0
     for l, z, s, u in slots:
         run, k = _runs(z['cube'][s, :u])
-        bid_p.append(run + nc)
+        bat_p.append(run + nc)
         nc += k
         pos_p.append(z['pos'][s, :u])
-        refl_p.append(z['refl'][s, :u])
+        ref_p.append(z['refl'][s, :u])
         idx = z['idx'][s, :u]
         sel = np.flatnonzero(idx >= 0)
         cpos_p.append(sel + nb)
         cg_p.append(base[l] + idx[sel].astype(np.int64))
         nb += u
-    arr = dict(pos=np.concatenate(pos_p), refl=np.concatenate(refl_p),
-               bid=np.concatenate(bid_p).astype(np.int64), cpos=np.concatenate(cpos_p))
-    cg = np.concatenate(cg_p)
-    sf = np.zeros(nc, np.float32)
-    _radius(arr['pos'], arr['bid'], sf)
-    arr['sf'] = np.maximum(sf, 1e-8).astype(np.float32)
+    arr = dict(pos=np.concatenate(pos_p), reflectance=np.concatenate(ref_p),
+               batch=np.concatenate(bat_p).astype(np.int64), cpos=np.concatenate(cpos_p))
     t = {}
     for k, a in arr.items():
         t[k] = torch.from_numpy(np.ascontiguousarray(a))
         if cuda:
             t[k] = t[k].pin_memory()
-    return dict(slots=slots, cg=cg, t=t)
+    return dict(slots=slots, cg=np.concatenate(cg_p), t=t)
 
 
-def _batch(slot_q, batch_q, base, spacing, state, cuda, stop, errs):
-    """Background: put the slots together into batches of state['S'] slots, at most 3 ahead."""
+def _batch(pipe, slot_q, batch_q, ctx):
+    """Background: put slots together into batches of ctx['S'] slots, at most 3 ahead."""
     cur = []
     while True:
-        item = _get(slot_q, stop, errs)
-        if item is _END:
+        item = pipe.get(slot_q)
+        if item is END:
             break
         l, z, used = item
         cur += [(l, z, s, int(used[s])) for s in range(len(used))]
         while True:
-            S = state['S']          # read once: the main thread may halve it
+            S = ctx['S']            # read once: the main thread may halve it
             if len(cur) < S:
                 break
-            _put(batch_q, _build(cur[:S], base, spacing, cuda), stop)
+            pipe.put(batch_q, _build(cur[:S], ctx['base'], ctx['cuda']))
             cur = cur[S:]
     if cur:
-        _put(batch_q, _build(cur, base, spacing, cuda), stop)
-    _put(batch_q, _END, stop)
+        pipe.put(batch_q, _build(cur, ctx['base'], ctx['cuda']))
+    pipe.put(batch_q, END)
 
 
-def _forward(model, bt, ctx):
-    """Network answers of one built batch, on the device: mean over the rotations, per core point."""
+def _forward(ctx, bt):
+    """Answers of one batch on the device: mean over the turns of the sigmoid of the logits, per core point."""
     dev = ctx['device']
     d = {k: v.to(dev, non_blocking=True) for k, v in bt['t'].items()}
-    vt = torch.tensor([100.0 * ctx['spacing']], dtype=torch.float32, device=dev)
     acc = torch.zeros(len(d['pos']), dtype=torch.float32, device=dev)
     with torch.inference_mode():
-        for th in ctx['angles']:
+        for th in TURNS:
             p = d['pos']
             if th != 0.0:
-                c, s_ = math.cos(th), math.sin(th)
-                R = torch.tensor([[c, -s_, 0.0], [s_, c, 0.0], [0.0, 0.0, 1.0]], dtype=torch.float32, device=dev)
+                c, s = math.cos(th), math.sin(th)
+                R = torch.tensor([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=torch.float32, device=dev)
                 p = d['pos'] @ R.T
-            data = types.SimpleNamespace(pos=p, batch=d['bid'], reflectance=d['refl'], sf=d['sf'], voxel_size=vt)
+            data = types.SimpleNamespace(pos=p, reflectance=d['reflectance'], batch=d['batch'])
             with torch.amp.autocast(dev.type, enabled=ctx['amp'], dtype=ctx['adt']):
-                out = model(data)
+                out = ctx['model'](data)
             acc.add_(torch.sigmoid(torch.nan_to_num(out.float().reshape(-1))))
-        return acc[d['cpos']] / len(ctx['angles'])
+        return acc[d['cpos']] / len(TURNS)
 
 
-def _answers(model, bt, ctx):
+def _answers(ctx, bt):
     """(batch, answers) pairs for a built batch. On out-of-memory the slots per batch are halved
     and the batch is redone in parts; the smaller size is kept for the rest of the plot."""
     try:
-        return [(bt, _forward(model, bt, ctx))]
+        return [(bt, _forward(ctx, bt))]
     except torch.cuda.OutOfMemoryError:
         torch.cuda.empty_cache()
         slots = bt['slots']
         if len(slots) <= 1:
             raise RuntimeError('out of memory on the device with one slot per batch: '
-                               'use a smaller model or a device with more memory') from None
+                               'use a device with more memory') from None
         new = max(1, len(slots) // 2)
-        ctx['state']['S'] = min(ctx['state']['S'], new)
+        ctx['S'] = min(ctx['S'], new)
         print(f'  out of memory: slots per batch {len(slots)} -> {new}', flush=True)
         out = []
         for i in range(0, len(slots), new):
-            sub = _build(slots[i:i + new], ctx['base'], ctx['spacing'], ctx['cuda'])
-            out += _answers(model, sub, ctx)
+            out += _answers(ctx, _build(slots[i:i + new], ctx['base'], ctx['cuda']))
         return out
 
 
@@ -965,19 +955,13 @@ def _store(bt, vals, G, T, cuda, inflight):
     inflight.append((ev, host, cg, bt))
 
 
-def _is_pred(name):
-    low = name.lower()
-    return 'prediction' in low or 'pwood' in low
-
-
-def _write(src, out_path, L, origin, base, G, spacing, is_wood, block, threads):
+def _write(src, out_path, L, origin, base, G, threshold, block):
     """Write every input point with its cell's answer. Returns (skipped, wood points).
     Blocks are read one ahead; lookups and row copies run over the threads; at most 3 blocks wait for the disk."""
     dt = src['dt']
     n = src['n']
     roles = src['roles']
-    inv = 1.0 / spacing
-    kept = [p for p in src['props'] if not _is_pred(p[0])]
+    kept = [p for p in src['props'] if not ('prediction' in p[0].lower() or 'pwood' in p[0].lower())]
     lines = ['ply', 'format binary_little_endian 1.0'] + src['comments'] + [f'element vertex {n}']
     lines += [f'property {t} {nm}' for nm, t, _ in kept]
     lines += ['property uchar prediction', 'property float pwood', 'end_header']
@@ -991,7 +975,7 @@ def _write(src, out_path, L, origin, base, G, spacing, is_wood, block, threads):
     outlen = dst + 5
     rb = dt.itemsize
     part = out_path + '.part'
-    pool = ThreadPoolExecutor(threads)   # lookups and row copies
+    pool = ThreadPoolExecutor(THREADS)   # lookups and row copies
     io = ThreadPoolExecutor(1)           # reads one block ahead
     wr = ThreadPoolExecutor(1)           # writes behind
     skipped, wood = 0, 0
@@ -1013,7 +997,7 @@ def _write(src, out_path, L, origin, base, G, spacing, is_wood, block, threads):
                     x, y, z = x[gi], y[gi], z[gi]
                 pg = np.zeros(len(x), np.float32)
                 if len(x):
-                    key, lo, od, c = _cells_block(pool, threads, x, y, z, origin, inv)
+                    key, lo, od, c = _cells_block(pool, x, y, z, origin)
                     jobs = [(lo + k, od[c[k]:c[k + 1]]) for k in range(len(c) - 1) if c[k + 1] > c[k]]
                     # each point belongs to one layer, so the jobs write to separate entries of pg
                     miss = sum(pool.map(lambda j: _find(key, L[j[0]]['tab'], L[j[0]]['sh'], L[j[0]]['K'],
@@ -1025,14 +1009,14 @@ def _write(src, out_path, L, origin, base, G, spacing, is_wood, block, threads):
                 else:
                     pw = np.zeros(m, np.float32)
                     pw[gi] = pg
-                pred = (pw >= is_wood).astype(np.uint8)
+                pred = (pw >= threshold).astype(np.uint8)
                 wood += int(pred.sum())
                 raw = np.empty((m, outlen), np.uint8)
                 bv = b.view(np.uint8).reshape(m, rb)
                 pb = pw.view(np.uint8).reshape(m, 4)
-                e = np.linspace(0, m, threads + 1).astype(np.int64)
+                e = np.linspace(0, m, THREADS + 1).astype(np.int64)
                 list(pool.map(lambda k: _glue(bv[e[k]:e[k + 1]], segs, raw[e[k]:e[k + 1]],
-                                              pred[e[k]:e[k + 1]], pb[e[k]:e[k + 1]]), range(threads)))
+                                              pred[e[k]:e[k + 1]], pb[e[k]:e[k + 1]]), range(THREADS)))
                 writes.append(wr.submit(fo.write, raw.reshape(-1)))
                 while len(writes) > 3:
                     writes.popleft().result()
@@ -1050,24 +1034,21 @@ def _write(src, out_path, L, origin, base, G, spacing, is_wood, block, threads):
     return skipped, wood
 
 
-def predict_plot(path, out_path, model, device, spacing=0.02, rotations=2, points_per_batch=32768,
-                 no_refl=False, is_wood=0.5, threads=None, block=4_000_000, info=None):
+def predict_plot(path, out_path, model, device, points=32768, no_refl=False, threshold=0.5,
+                 block=BLOCK, info=None):
     """Predict one plot: read, thin, cut, run the network, write one PLY.
     Cutting, batching and the network run as a pipeline of background threads.
     info: optional function for short messages (e.g. print).
-    Returns a dict with points, kept cells, slots, seconds for read, network and write, wood share, skipped, refl."""
-    from src.trainer import _resolve_amp_config
-
+    Returns points, kept cells, slots, seconds for read, network and write, wood share, skipped, refl."""
     device = torch.device(device)
-    threads = max(1, threads or os.cpu_count() or 1)
     if hasattr(model, 'eval'):
         model.eval()
-    amp, adt, _ = _resolve_amp_config(device, 'auto')
+    amp, adt = amp_for(device)
     cuda = device.type == 'cuda'
 
     t0 = time.perf_counter()
     src = _source(path, block)
-    th = _thin(src, spacing, no_refl, threads, block)
+    th = _thin(src, no_refl, block)
     L = th['L']
     layers = sorted(L)
     base = {}
@@ -1081,38 +1062,35 @@ def predict_plot(path, out_path, model, device, spacing=0.02, rotations=2, point
         info('  no reflectance in this plot: the result is based on shape alone')
     t1 = time.perf_counter()
 
-    ctx = dict(device=device, amp=amp, adt=adt, spacing=spacing, base=base, cuda=cuda,
-               angles=_angles(rotations), state=dict(S=max(1, points_per_batch // CAP)))
-    stop = threading.Event()
-    errs = []
+    ctx = dict(model=model, device=device, amp=amp, adt=adt, base=base, cuda=cuda,
+               S=max(1, points // CAP))
+    pipe = Pipe()
     slot_q = queue.Queue(2)     # at most 2 layers ahead
     batch_q = queue.Queue(3)    # at most 3 batches ahead
-    ths = [_start(_cut, (L, layers, spacing, slot_q, stop), stop, errs),
-           _start(_batch, (slot_q, batch_q, base, spacing, ctx['state'], cuda, stop, errs), stop, errs)]
+    pipe.start(_cut, L, layers, slot_q)
+    pipe.start(_batch, slot_q, batch_q, ctx)
     inflight = deque()
     nslots = 0
     bar = tqdm(unit='slot', desc='Predict')
     try:
         while True:
-            bt = _get(batch_q, stop, errs)
-            if bt is _END:
+            bt = pipe.get(batch_q)
+            if bt is END:
                 break
-            for part, vals in _answers(model, bt, ctx):
+            for part, vals in _answers(ctx, bt):
                 _store(part, vals, G, T, cuda, inflight)
             nslots += len(bt['slots'])
             bar.update(len(bt['slots']))
         while inflight:
             _done(inflight.popleft(), G)
     finally:
-        stop.set()
-        for t in ths:
-            t.join()
+        pipe.close()
         bar.close()
     if (T != 1).any():
         raise RuntimeError(f'{int((T != 1).sum())} kept cells were not answered exactly once')
     t2 = time.perf_counter()
 
-    skipped, wood = _write(src, out_path, L, th['origin'], base, G, spacing, is_wood, block, threads)
+    skipped, wood = _write(src, out_path, L, th['origin'], base, G, threshold, block)
     t3 = time.perf_counter()
     return dict(points=src['n'], kept=total, slots=nslots, read_s=t1 - t0, net_s=t2 - t1,
                 write_s=t3 - t2, wood=wood / max(1, src['n']), skipped=skipped, refl=th['refl'])

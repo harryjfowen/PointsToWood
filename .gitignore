@@ -21,13 +21,11 @@ Thumbs.db
 /data/
 pointstowood/
 
-# Model files — only the four deployed models tracked via LFS
+# Model files: only the released one, through LFS
 *.pth
-!model/h4mcc-eu.pth
-!model/h4mcc-finland.pth
-!model/h4mcc-poland.pth
-!model/h4mcc-spain.pth
+!model/ptw3.pth
 *.csv
+/results/
 
 # Ignore any archived or data folder in subdirectories
 **/archive/

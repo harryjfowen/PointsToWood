@@ -1,4 +1,4 @@
-"""Tests for src/plot_stream.py. Run with pytest, or with `python tests/test_plot_stream.py`.
+"""Tests for src/stream.py. Run with pytest, or with `python tests/test_stream.py`.
 
 The checks use plain numpy (not the module's own functions) wherever they compare results.
 """
@@ -14,10 +14,10 @@ import torch
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from src import plot_stream as ps  # noqa: E402
+from src import stream as ps  # noqa: E402
 
 SP = 0.02
-WORK = tempfile.mkdtemp(prefix='p2w_plot_stream_')
+WORK = tempfile.mkdtemp(prefix='stream_test_')
 
 
 # ---------------------------------------------------------------- helpers
@@ -124,7 +124,7 @@ def test_thinning():
     xyz, _ = _cloud(rng, 20000)
     path = os.path.join(WORK, 'thin_norefl.ply')
     _write_ply(path, [('x', 'double', xyz[:, 0]), ('y', 'double', xyz[:, 1]), ('z', 'double', xyz[:, 2])])
-    out = ps.read_plot(path, spacing=SP)
+    out = ps.read_plot(path)
     idx, key = _np_brightest(xyz, np.zeros(len(xyz)))
     assert len(out['cell']) == len(idx), ('no reflectance: kept cells', len(out['cell']), len(idx))
     assert np.all(out['refl'] == 0)
@@ -134,7 +134,7 @@ def test_thinning():
     r = rng.normal(size=len(xyz))
     _write_ply(path2, [('x', 'float', xyz[:, 0]), ('y', 'float', xyz[:, 1]), ('z', 'float', xyz[:, 2]),
                        ('reflectance', 'float', r.astype(np.float32))])
-    out2 = ps.read_plot(path2, spacing=SP, no_refl=True)
+    out2 = ps.read_plot(path2, no_refl=True)
     idx2, key2 = _np_brightest(xyz, np.zeros(len(xyz)))
     _same_cells(out2, idx2, key2, xyz, np.zeros(len(xyz)))
 
@@ -143,7 +143,7 @@ def _check_thin(name, xyz, r):
     path = os.path.join(WORK, 'thin_%s.ply' % abs(hash(name)))
     _write_ply(path, [('x', 'double', xyz[:, 0]), ('y', 'double', xyz[:, 1]), ('z', 'double', xyz[:, 2]),
                       ('scalar_Reflectance', 'float', r.astype(np.float32))])
-    out = ps.read_plot(path, spacing=SP)
+    out = ps.read_plot(path)
     idx, key = _np_brightest(xyz, r.astype(np.float32))
     assert len(out['cell']) == len(idx), (name, 'kept cells', len(out['cell']), len(idx))
     rank_all = _np_rank(r.astype(np.float32))
@@ -167,8 +167,6 @@ def _same_cells(out, idx, key, xyz, r, rank_all=None, tol=1e-6):
 
 
 def test_rank_values():
-    import torch as _t
-    from src.utils import quantile_normalize_reflectance
     rng = np.random.default_rng(2)
     cases = {'integers 0..255': rng.integers(0, 256, 5000).astype(np.float32),
              'random floats with negatives': (rng.normal(size=5000) * 30).astype(np.float32)}
@@ -178,16 +176,14 @@ def test_rank_values():
         path = os.path.join(WORK, 'rank_%d.ply' % n)
         _write_ply(path, [('x', 'double', xyz[:, 0]), ('y', 'double', xyz[:, 1]), ('z', 'double', xyz[:, 2]),
                           ('reflectance', 'float', vals)])
-        out = ps.read_plot(path, spacing=SP)
+        out = ps.read_plot(path)
         order = np.argsort(out['cell'][:, 0])
         got = out['refl'][order]
-        want = quantile_normalize_reflectance(_t.tensor(vals)).numpy()
         tol = 1e-6 if name.startswith('integers') else 0.002
-        assert np.max(np.abs(got - want)) < tol, (name, np.max(np.abs(got - want)))
         assert np.max(np.abs(got - _np_rank(vals))) < tol, (name, 'numpy rank')
 
 
-def _cut_check(cell, offset, capacity=16384):
+def _cut_check(cell, offset, capacity=32768):
     point, ptr, is_core, box = ps.cut_cubes(cell, offset=offset, capacity=capacity)
     n = len(cell)
     assert np.all(np.bincount(point[is_core], minlength=n) == 1), 'each point must be core exactly once'
@@ -248,18 +244,17 @@ def test_predict_values_and_columns():
                           ('scalar_Reflectance', 'float', r), ('label', 'uchar', lab), ('id', 'int', ids),
                           ('pwood', 'float', old_pw), ('prediction', 'uchar', old_pr)])
     want = _expected_pwood(xyz, r)
-    for rot in (1, 2, 4):
-        out = os.path.join(WORK, f'pred_out_{rot}.ply')
-        st = _predict(src, out, rotations=rot, block=20000)
-        assert st['points'] == len(xyz) and st['skipped'] == 0
-        rows, names, types = _read_ply_bin(out)
-        assert names == ['x', 'y', 'z', 'scalar_Reflectance', 'label', 'id', 'prediction', 'pwood'], names
-        assert types[-2:] == ['uchar', 'float'], types
-        got = rows['pwood'].astype(np.float64)
-        assert np.max(np.abs(got - want)) < 1e-3, ('pwood', rot, np.max(np.abs(got - want)))
-        assert np.array_equal(rows['prediction'], (rows['pwood'] >= 0.5).astype(np.uint8))
-        for nm in ('x', 'y', 'z', 'scalar_Reflectance', 'label', 'id'):
-            assert rows[nm].tobytes() == _col(src, dt, nm).tobytes(), ('column changed', nm)
+    out = os.path.join(WORK, 'pred_out.ply')
+    st = _predict(src, out, block=20000)
+    assert st['points'] == len(xyz) and st['skipped'] == 0
+    rows, names, types = _read_ply_bin(out)
+    assert names == ['x', 'y', 'z', 'scalar_Reflectance', 'label', 'id', 'prediction', 'pwood'], names
+    assert types[-2:] == ['uchar', 'float'], types
+    got = rows['pwood'].astype(np.float64)
+    assert np.max(np.abs(got - want)) < 1e-3, ('pwood', np.max(np.abs(got - want)))
+    assert np.array_equal(rows['prediction'], (rows['pwood'] >= 0.5).astype(np.uint8))
+    for nm in ('x', 'y', 'z', 'scalar_Reflectance', 'label', 'id'):
+        assert rows[nm].tobytes() == _col(src, dt, nm).tobytes(), ('column changed', nm)
     # ascii PLY, one point, las
     _check_ascii(xyz[:500], r[:500])
     _check_single()
@@ -316,7 +311,7 @@ def _check_las(rng):
     _predict(path, out, block=1000)
     rows, names, _ = _read_ply_bin(out)
     assert len(rows) == 5000 and names[-2:] == ['prediction', 'pwood']
-    # no reflectance in the table (load_file keeps only x, y, z): every point gets rank 0, pwood 0.5
+    # no reflectance in the table (intensity all zero): every point gets rank 0, pwood 0.5
     assert np.max(np.abs(rows['pwood'] - 0.5)) < 1e-3, 'las without reflectance'
 
 
@@ -329,11 +324,9 @@ def _check_batches(rng):
             assert np.all(np.diff(b) >= 0), 'batch numbers must be increasing'
             u = np.unique(b)
             assert np.array_equal(u, np.arange(len(u))), 'batch numbers must be consecutive from 0'
-            assert len(b) <= seen.get('ppb', 32768), ('batch above points_per_batch', len(b))
-            assert float(data.voxel_size.reshape(-1)[0]) == 2.0
+            assert len(b) <= seen.get('ppb', 32768), ('batch above points', len(b))
             d = np.diff(b)
             assert np.all((d == 0) | (d == 1)), 'points of one cube must be contiguous'
-            assert len(data.sf) == len(u)
             seen['batches'] = seen.get('batches', 0) + 1
             return torch.zeros(len(b))
 
@@ -342,60 +335,9 @@ def _check_batches(rng):
     _write_ply(path, [('x', 'double', xyz[:, 0]), ('y', 'double', xyz[:, 1]), ('z', 'double', xyz[:, 2]),
                       ('reflectance', 'float', r.astype(np.float32))])
     seen['ppb'] = 32768
-    _predict(path, os.path.join(WORK, 'batch_out.ply'), model=Check(), points_per_batch=32768)
+    _predict(path, os.path.join(WORK, 'batch_out.ply'), model=Check(), points=32768)
     assert seen.get('batches', 0) > 0
 
-
-def test_real_network():
-    try:
-        import torch_scatter  # noqa: F401
-    except ImportError:
-        print('  (skipped: torch_scatter is not installed)')
-        return
-    from src.model import NetFull
-    from src.predicter import load_inference_model
-    import types as _types
-
-    torch.manual_seed(0)
-    net = NetFull(num_classes=1, C=16, num_kernel_points=16, spatial_mix_lite=True, flash_dim=32,
-                  compressed_head=True, k_neighbors=32)
-    ckpt = os.path.join(WORK, 'random_net.pth')
-    torch.save({'model_state_dict': net.state_dict(),
-                'model_config': {'model_family': 'full', 'c_base': 16, 'num_kernel_points': 16,
-                                 'spatial_mix_lite': True, 'flash_dim': 32, 'compressed_head': True,
-                                 'k_neighbors': 32}}, ckpt)
-    # 3 m piece of ger08
-    src_ply = '/mnt/user-data/uploads/pointstowood/data/library/ger08.ply'
-    piece = os.path.join(WORK, 'piece3m.ply')
-    from src.io import load_file
-    df = load_file(src_ply)
-    cx = df['x'].median()
-    cy = df['y'].median()
-    df = df[(df.x >= cx) & (df.x < cx + 3) & (df.y >= cy) & (df.y < cy + 3)]
-    cols = [(c, 'double', df[c].to_numpy(np.float64)) for c in ('x', 'y', 'z')]
-    _write_ply(piece, cols + [('reflectance', 'float', df['reflectance'].to_numpy(np.float32))]
-               if 'reflectance' in df.columns else cols)
-    # run predict.py as a separate process
-    res = subprocess.run([sys.executable, os.path.join(ROOT, 'predict.py'), piece, '--model', ckpt,
-                          '--num-procs', '2'], capture_output=True, text=True)
-    assert res.returncode == 0, res.stdout[-2000:] + res.stderr[-2000:]
-    out = os.path.join(WORK, 'piece3m-ptw.ply')
-    rows, names, _ = _read_ply_bin(out)
-    assert len(rows) == len(df)
-    pw = rows['pwood'].astype(np.float64)
-    assert np.all(np.isfinite(pw)) and pw.min() >= 0 and pw.max() <= 1
-    # in-process run of the same network: same batches, so the answers must agree with the CLI run
-    loaded = _types.SimpleNamespace(wdir=ROOT, model=ckpt, batch_size=0, max_points_per_batch=32768)
-    model = load_inference_model(loaded, torch.device('cpu'))
-    inproc = os.path.join(WORK, 'piece3m_inproc.ply')
-    ps.predict_plot(piece, inproc, model, 'cpu', points_per_batch=loaded.max_points_per_batch)
-    ref, _, _ = _read_ply_bin(inproc)
-    assert np.array_equal(ref['x'], rows['x']) and np.array_equal(ref['z'], rows['z']), 'order of points changed'
-    assert np.max(np.abs(ref['pwood'].astype(np.float64) - pw)) < 1e-4, (
-        'predict.py vs in-process run', np.max(np.abs(ref['pwood'].astype(np.float64) - pw)))
-
-
-# ---------------------------------------------------------------- pipeline, memory, LAS and messages
 
 def _expect_error(fn, msg):
     try:
@@ -439,7 +381,7 @@ def test_background_errors():
         def forward(self, data):
             raise RuntimeError('boom in network')
     try:
-        def bad_slices(L, l, sp):
+        def bad_slices(L, l):
             raise ValueError('boom in slicing')
         ps._layer_slots = bad_slices          # error in the cutting thread
         _expect_error(lambda: _predict(path, out, block=5000), 'boom in slicing')
@@ -482,7 +424,7 @@ def test_out_of_memory_halving():
     out = os.path.join(WORK, 'oom_out.ply')
     buf = _io.StringIO()
     with contextlib.redirect_stdout(buf):
-        _predict(path, out, model=Big(), points_per_batch=32768)
+        _predict(path, out, model=Big(), points=65536)
     assert 'out of memory: slots per batch 2 -> 1' in buf.getvalue(), buf.getvalue()
     assert 1 <= Big.raised <= 4, ('halved size must be kept', Big.raised)
     a, _, _ = _read_ply_bin(ref_out)
@@ -492,7 +434,7 @@ def test_out_of_memory_halving():
     class Never(torch.nn.Module):
         def forward(self, data):
             raise torch.cuda.OutOfMemoryError('stand-in: always out of memory')
-    _expect_error(lambda: _predict(path, out, model=Never(), points_per_batch=32768), 'one slot per batch')
+    _expect_error(lambda: _predict(path, out, model=Never(), points=65536), 'one slot per batch')
 
 
 def test_las_reflectance():
@@ -544,6 +486,27 @@ def test_las_reflectance():
     assert np.max(np.abs(rows['pwood'] - 0.5)) < 1e-3, 'all-zero intensity must give shape-only answers'
 
 
+def test_load_and_save_ply():
+    """src/io.py reads mixed column types back, binary and ASCII, and writes colours as whole numbers."""
+    from src.io import load_file, save_file
+    xyz, r = _cloud(np.random.default_rng(3), 500)
+    path = os.path.join(WORK, 'io_in.ply')
+    _write_ply(path, [('x', 'float', xyz[:, 0]), ('y', 'double', xyz[:, 1]), ('z', 'float', xyz[:, 2]),
+                      ('label', 'uchar', np.arange(500) % 2), ('id', 'int', np.arange(500))])
+    a = load_file(path)
+    assert list(a.columns) == ['x', 'y', 'z', 'label', 'id'] and (a['id'] == np.arange(500)).all()
+    assert np.array_equal(a['y'], xyz[:, 1]) and np.allclose(a['x'], xyz[:, 0], atol=1e-5)
+    a['red'], a['green'], a['blue'] = 1, 2, 255
+    save_file(os.path.join(WORK, 'io_out.ply'), a)
+    b = load_file(os.path.join(WORK, 'io_out.ply'))
+    assert np.array_equal(a[['x', 'y', 'z', 'label', 'id', 'blue']], b[['x', 'y', 'z', 'label', 'id', 'blue']])
+    assert b['blue'].dtype.kind == 'i'
+    with open(os.path.join(WORK, 'io_ascii.ply'), 'w') as f:
+        f.write('ply\nformat ascii 1.0\nelement vertex 2\nproperty float x\nproperty float y\nproperty float z\n'
+                'end_header\n1 2 3\n4 5 6\n')
+    assert load_file(os.path.join(WORK, 'io_ascii.ply')).to_numpy().tolist() == [[1, 2, 3], [4, 5, 6]]
+
+
 def test_memory_freed():
     rng = np.random.default_rng(12)
     xyz = rng.uniform(0, 6.0, (60000, 3)) * np.array([1.0, 1.0, 0.3])
@@ -554,7 +517,7 @@ def test_memory_freed():
     seen = {'checks': 0}
     real = ps._layer_slots
 
-    def watch(L, l, sp):
+    def watch(L, l):
         lay = sorted(L)
         i = lay.index(l)
         for m in lay[:max(0, i - 2)]:
@@ -563,7 +526,7 @@ def test_memory_freed():
             assert L[lay[i - 1]]['P'].shape[0] > 0, ('margin layer freed too early', lay[i - 1], l)
         seen['checks'] += 1
         seen['L'] = L
-        return real(L, l, sp)
+        return real(L, l)
 
     ps._layer_slots = watch
     try:
@@ -596,8 +559,8 @@ def test_no_reflectance_message():
 
 
 TESTS = [test_thinning, test_rank_values, test_cut_cubes, test_predict_values_and_columns,
-         test_background_errors, test_out_of_memory_halving, test_las_reflectance, test_memory_freed,
-         test_no_reflectance_message, test_real_network]
+         test_background_errors, test_out_of_memory_halving, test_las_reflectance, test_load_and_save_ply, test_memory_freed,
+         test_no_reflectance_message]
 
 
 def test_all():
