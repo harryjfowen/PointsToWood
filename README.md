@@ -81,16 +81,16 @@ Labelled plots go into three folders, one sub-folder per site (`data/train/<site
 | Folder | What it is for |
 |---|---|
 | `data/train` | learned from; every site is drawn equally often, whatever its size |
-| `data/val` | scored every epoch; only picks the best epoch, so it is kept small |
-| `data/eval` | the fair test: plots the network never learns from and that choose nothing |
+| `data/val` | scored every epoch to pick the best one; a strip of every forest |
+| `data/eval` | the test, never learned from and never used to choose: another strip of every forest, and a few whole plots that are new to the network |
 
-To sort a plot library with a `metadata.csv` into these folders (links; only the plots that are divided by trees are written anew):
+To sort a plot library with a `metadata.csv` into these folders (whole plots are linked, cut ones are written as new files):
 
 ```bash
 python split_library.py path/to/library
 ```
 
-One whole plot of every real site goes to eval, as little as possible to val, and everything else to train. The list is at the top of `split_library.py`. Once the recipe is settled, `--final` puts the eval plots into train as well, for the model to release.
+Every block of forest is cut into three: 10 % at one end for val, 15 % at the other for eval, the rest for train. The cut is turned so that both strips hold about as much wood as the whole plot. Four plots go to eval whole; only they show how the network does in a forest it has never seen. The choices are at the top of `split_library.py`. Once the recipe is settled, `--final` puts the eval plots into train as well, for the model to release.
 
 Synthetic trees (site `boreal3d`) have no reflectance. In training they get a made-up one: two overlapping bell curves for wood and leaf, drawn anew for every cube, in the range measured on eleven real plots.
 
@@ -112,7 +112,7 @@ python train.py --name ptw3 --resume            # carry on after a stop (repeat 
 | `--resume` | off | carry on from the last epoch |
 | `--wandb` | off | log to Weights & Biases |
 
-Each epoch up to 200 fixed cubes of every validation plot are scored (wood IoU, precision and recall, with and without reflectance). The best model by mean wood IoU is saved to `model/<name>.pth`; `model/<name>-last.pth` holds the state to resume from. Every 10 epochs the val and eval plots are written out as classified point clouds to `results/<name>/val` and `results/<name>/eval`, for looking at. One CSV line per epoch goes to `results/<name>/history.csv`. Each epoch draws new cubes, cut at new positions, from all training plots.
+Each epoch up to 60 fixed cubes of every validation plot are scored (wood IoU, precision and recall, with and without reflectance). The best model by mean wood IoU (every site counts the same) is saved to `model/<name>.pth`; `model/<name>-last.pth` holds the state to resume from. Every 10 epochs the val and eval plots are written out as classified point clouds to `results/<name>/val` and `results/<name>/eval`, for looking at. One CSV line per epoch goes to `results/<name>/history.csv`. Each epoch draws new cubes, cut at new positions, from all training plots.
 
 One full batch needs roughly 8 GB for training (measured on a CPU in 16 bit), so a 16 GB GPU should do. Time your own card first; the script also shows whether `torch.compile` would help:
 

@@ -24,7 +24,7 @@ WEIGHT_DECAY = 0.01
 CLIP_NORM = 1.0
 AVERAGE_MAX = 0.999
 UNIFORM_FRACTION = 0.10    # first share of the epochs: cubes drawn uniformly
-VAL_CUBES = 200            # validation cubes per plot, the same ones every epoch
+VAL_CUBES = 60             # validation cubes per plot, the same ones every epoch
 MAX_BAD_RUN = 20           # consecutive skipped batches before the run stops
 LOG_EVERY = 25             # batches between progress lines
 OUTPUT_EVERY = 10          # epochs between written val and eval plots
@@ -267,9 +267,14 @@ class Trainer:
                 'iou': (tp / (tp + fp + fn).clamp(min=1)).cpu().numpy(),
                 'prec': (tp / (tp + fp).clamp(min=1)).cpu().numpy(),
                 'rec': (tp / (tp + fn).clamp(min=1)).cpu().numpy()}
-        return {'plots': [p.name for p in self.val_plots.plots],
-                'iou_refl': float(result['refl']['iou'].mean()),
-                'iou_norefl': float(result['norefl']['iou'].mean()), **result}
+        site = np.array([p.site for p in self.val_plots.plots])
+
+        def mean(iou):
+            """Mean over the sites of each site's mean: every site has the same say, as in training."""
+            return float((np.bincount(site, weights=iou) / np.bincount(site)).mean())
+
+        return {'plots': [p.name for p in self.val_plots.plots], 'iou_refl': mean(result['refl']['iou']),
+                'iou_norefl': mean(result['norefl']['iou']), **result}
 
     def _print_sites(self, cubes):
         plots = self.train_plots
