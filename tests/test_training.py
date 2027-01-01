@@ -1,25 +1,30 @@
-"""Training checks with a small stand-in network: augmentation, sampler, batches, schedule,
-accumulation, skipped batches, validation inputs, atomic saves, resume and eval outputs."""
+"""Training checks with a small stand-in network: augmentation, sites and the sampler, batches, cubes,
+schedule, accumulation, skipped batches, validation inputs, atomic saves, resume and eval outputs."""
 import glob
 import math
 import os
 import shutil
 import sys
 import tempfile
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
+import pytest
 import torch
 import torch.nn as nn
 import torch_scatter
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
+from src import data as data_module
+from src import trainer as trainer_module
 from src.augment import augment_cube, mix_cubes
 from src.data import Plots, Cubes, Sampler, iter_batches
 from src.io import load_file, save_file
 from src.model import PointsToWood, load_model
-from src.trainer import Config, Trainer, schedule
+from src.stream import cut_cubes, SPACING
+from src.trainer import Config, Trainer, schedule, _plot_files, _plots
 
 WORK = tempfile.mkdtemp(prefix='p2w_training_')
 
@@ -49,7 +54,7 @@ def small_tree(name, seed):
 
 
 BOX_TRAIN = small_tree('train_tree.ply', 7)
-BOX_TEST = small_tree('test_tree.ply', 8)
+BOX_VAL = small_tree('val_tree.ply', 8)
 
 
 class StandIn(nn.Module):
@@ -132,26 +137,32 @@ def _seeded_standin():
 
 
 def _config(root, name, **kw):
-    base = dict(name=name, root=root, epochs=2, points=4000, accumulate=3, lr=1e-3, width=16, wandb=False)
+    base = dict(name=name, root=root, epochs=2, cubes=8, points=4000, accumulate=3, lr=1e-3, width=16,
+                wandb=False)
     base.update(kw)
     return Config(**base)
 
 
 def _make_root(path, eval_too=False):
-    for split, src in (('train', BOX_TRAIN), ('test', BOX_TEST)):
+    for split, src in (('train', BOX_TRAIN), ('val', BOX_VAL)):
         os.makedirs(os.path.join(path, 'data', split), exist_ok=True)
         shutil.copy(src, os.path.join(path, 'data', split, os.path.basename(src)))
     os.makedirs(os.path.join(path, 'data', 'eval'), exist_ok=True)
     if eval_too:
-        shutil.copy(BOX_TEST, os.path.join(path, 'data', 'eval', os.path.basename(BOX_TEST)))
+        shutil.copy(BOX_VAL, os.path.join(path, 'data', 'eval', os.path.basename(BOX_VAL)))
     return str(path)
 
 
 def _cubes(root, split='train', seed=0, capacity=32768):
-    paths = sorted(glob.glob(os.path.join(root, 'data', split, '*.ply')))
-    plots = Plots(paths, labelled=True)
+    found = _plot_files(root, split)
+    plots = Plots([p for p, _ in found], labelled=True, sites=[s for _, s in found])
     rng = np.random.default_rng(seed)
     return plots, Cubes(plots, rng.integers(0, 100, size=(len(plots), 3)), capacity)
+
+
+def _all_cube_tensors(cubes):
+    parts = [cubes.cube(i) for i in range(len(cubes))]
+    return [torch.cat([p[k] for p in parts]) for k in range(4)]
 
 
 # ---------------------------------------------------------------- augmentation
@@ -204,10 +215,10 @@ def test_mix_removes_leaf_points_in_wood_voxels_and_respects_limit():
 def test_core_points_lie_inside_the_cube_centre_frame(tmp_path):
     root = _make_root(tmp_path / 'a')
     _, cubes = _cubes(root)
-    core = cubes.core.numpy()
-    pos = cubes.pos.numpy()
+    pos, _, _, core = _all_cube_tensors(cubes)
+    core = core.numpy()
     assert core.any()
-    assert np.abs(pos[core]).max() <= 1.0 + 1e-4  # 2 m cubes: core within 1 m of the centre
+    assert np.abs(pos.numpy()[core]).max() <= 1.0 + 1e-4  # 2 m cubes: core within 1 m of the centre
 
 
 def test_eval_batches_keep_every_point_once(tmp_path):
@@ -217,31 +228,87 @@ def test_eval_batches_keep_every_point_once(tmp_path):
     for b in iter_batches(cubes, np.arange(len(cubes)), 40000, train=False):
         assert len(b.pos) <= 40000
         total += len(b.pos)
-    assert total == int(cubes.starts[-1])
+    assert total == int(cubes.sizes.sum())
 
 
-def test_sampler_follows_loss_weights_and_clips_them():
-    class Fake:
-        def __init__(self, home):
-            self.home = np.asarray(home)
+def test_cube_matches_a_direct_cut(tmp_path):
+    """cube(i) rebuilt from a fresh cut of the plot: same points, reflectance, labels, core flags, centre."""
+    root = _make_root(tmp_path / 'direct')
+    plots, cubes = _cubes(root, 'train', seed=3, capacity=4000)
+    offset = np.random.default_rng(3).integers(0, 100, size=(len(plots), 3))[0]
+    plot = plots.plots[0]
+    point, ptr, is_core, box = cut_cubes(plot.cell, offset=tuple(int(v) for v in offset), capacity=4000)
+    expected = []
+    for j in range(len(ptr) - 1):
+        s, e = ptr[j], ptr[j + 1]
+        if is_core[s:e].any():
+            centre = (box[j, 0::2] + box[j, 1::2]) / 2.0 * SPACING
+            idx = point[s:e]
+            expected.append((plot.xyz[idx] - centre, plot.refl[idx], plot.label[idx], is_core[s:e]))
+    mine = np.flatnonzero(cubes.plot_index == 0)
+    assert len(mine) == len(expected) > 0
+    for i, (pos, refl, y, core) in zip(mine, expected):
+        got = cubes.cube(i)
+        assert np.array_equal(got[0].numpy(), pos.astype(np.float32))
+        assert np.array_equal(got[1].numpy(), refl.astype(np.float32))
+        assert np.array_equal(got[2].numpy(), y.astype(np.float32))
+        assert np.array_equal(got[3].numpy(), core)
+        assert int(cubes.sizes[i]) == len(pos)
+    assert cubes.cuts[0].point.dtype == np.int32 and plot.home_inv.dtype == np.int32
 
-        def __len__(self):
-            return len(self.home)
 
-    cubes = Fake([0] * 1000 + [1] * 1000 + [2] * 1000)
-    sampler = Sampler(3, draws=60000)
-    sampler.memory = torch.tensor([10.0, 1.0, float('nan')], dtype=torch.float64)  # cell 0 very hard
-    rng = np.random.default_rng(0)
-    draws = sampler.draw(cubes, uniform=False, rng=rng)
-    counts = np.bincount(cubes.home[draws], minlength=3) / 1000.0
-    # mean of seen cells 5.5: weights clip(10/5.5, 1/3, 3)=1.82, clip(1/5.5)=0.333..., unseen 1
-    w = np.array([1.82, 1 / 5.5 if (1 / 5.5) > 1 / 3 else 1 / 3, 1.0])
-    expect = w / w.sum()
-    got = counts / counts.sum()
-    assert np.allclose(got, expect, atol=0.02), (got, expect)
-    uniform = sampler.draw(cubes, uniform=True, rng=rng)
-    counts_u = np.bincount(cubes.home[uniform], minlength=3) / 60000.0
-    assert np.allclose(counts_u, [1 / 3] * 3, atol=0.02)
+def _fake_plots(home_site, n_sites):
+    return SimpleNamespace(home_site=np.asarray(home_site, np.int32), n_home=len(home_site),
+                           site_names=[str(i) for i in range(n_sites)])
+
+
+class FakeCubes:
+    """Cubes with only the fields the sampler and the batches read; `tensors` gives cube(i)."""
+
+    def __init__(self, home, site, share=None, tensors=None):
+        self.home = np.asarray(home, np.int64)
+        self.site = np.asarray(site, np.int32)
+        self.share = np.zeros(len(self.home)) if share is None else np.asarray(share, float)
+        self.capacity = 10 ** 6
+        self.tensors = tensors
+
+    def __len__(self):
+        return len(self.home)
+
+    def cube(self, i):
+        return self.tensors[i]
+
+
+def _fake_cubes(home, site):
+    return FakeCubes(home, site)
+
+
+def test_sampler_gives_each_site_the_same_share_whatever_its_cube_count():
+    # site 0: 1000 cubes in cells 0 and 1; site 1: 20 000 cubes in cell 2. Each gets half the draws.
+    home = [0] * 500 + [1] * 500 + [2] * 20000
+    site = [0] * 1000 + [1] * 20000
+    cubes = _fake_cubes(home, site)
+    sampler = Sampler(_fake_plots([0, 0, 1], 2), draws=60000)
+    draws = sampler.draw(cubes, uniform=True, rng=np.random.default_rng(0))
+    share = np.bincount(cubes.site[draws], minlength=2) / len(draws)
+    assert np.allclose(share, [0.5, 0.5], atol=0.01), share
+
+
+def test_sampler_weights_cubes_by_loss_within_a_site_and_clips_them():
+    # site 0: four cells of 250 cubes; site 1: one cell of 1000 cubes (unseen, so weight 1 throughout)
+    cubes = _fake_cubes([0] * 250 + [1] * 250 + [2] * 250 + [3] * 250 + [4] * 1000,
+                        [0] * 1000 + [1] * 1000)
+    sampler = Sampler(_fake_plots([0, 0, 0, 0, 1], 2), draws=60000)
+    # site 0 losses 100, 1, 1, 0.01: mean 25.5. Weights clip(3.9, 1/3, 3) = 3 for cell 0 and
+    # clip(0.039) = 1/3 for cells 1 to 3, so cell 0 takes 3 / 4 of the site's draws.
+    sampler.memory = torch.tensor([100.0, 1.0, 1.0, 0.01, float('nan')], dtype=torch.float64)
+    draws = sampler.draw(cubes, uniform=False, rng=np.random.default_rng(0))
+    in_site0 = draws[cubes.site[draws] == 0]
+    assert abs(np.mean(cubes.home[in_site0] == 0) - 0.75) < 0.01
+    assert abs(np.mean(cubes.site[draws] == 0) - 0.5) < 0.01
+    uniform = sampler.draw(cubes, uniform=True, rng=np.random.default_rng(1))
+    in_site0 = uniform[cubes.site[uniform] == 0]
+    assert np.allclose(np.bincount(cubes.home[in_site0], minlength=4)[:4] / len(in_site0), 0.25, atol=0.01)
 
 
 def test_schedule_runs_up_then_down_like_onecycle():
@@ -256,7 +323,7 @@ def test_schedule_runs_up_then_down_like_onecycle():
 
 
 def test_sampler_memory_update_is_a_running_mean():
-    sampler = Sampler(2, draws=1)
+    sampler = Sampler(_fake_plots([0, 1], 2), draws=1)
     sampler.update(torch.tensor([2.0, 0.0], dtype=torch.float64), torch.tensor([2.0, 0.0], dtype=torch.float64))
     assert float(sampler.memory[0]) == 1.0 and math.isnan(float(sampler.memory[1]))
     sampler.update(torch.tensor([4.0, 0.0], dtype=torch.float64), torch.tensor([1.0, 0.0], dtype=torch.float64))
@@ -264,6 +331,71 @@ def test_sampler_memory_update_is_a_running_mean():
 
 
 # ---------------------------------------------------------------- trainer
+
+def test_donors_come_from_the_same_site(monkeypatch):
+    """Leaf cubes of three sites: A and B have wood donors of their own, C has none. Every point of a
+    mixed cube must carry its own site's reflectance code, and site C's cubes are never mixed."""
+    monkeypatch.setattr(data_module, 'MIX_PROB', 1.0)
+    monkeypatch.setattr(data_module, 'augment_cube', lambda pos, refl, y, core: (pos, refl, y, core))
+    g = torch.Generator().manual_seed(4)
+    site_of, share, tensors = [], [], []
+
+    def add(site, wood):
+        n = 300
+        pos = (torch.rand(n, 3, generator=g) - 0.5) * 0.8
+        y = torch.ones(n) if wood else torch.zeros(n)
+        tensors.append((pos, torch.full((n,), 100.0 * (site + 1)), y, torch.ones(n, dtype=torch.bool)))
+        site_of.append(site)
+        share.append(float(wood))
+
+    for _ in range(6):
+        add(0, False)
+    add(0, True)
+    for _ in range(6):
+        add(1, False)
+    add(1, True)
+    for _ in range(6):
+        add(2, False)
+    cubes = FakeCubes(np.zeros(len(site_of), np.int64), site_of, share, tensors)
+    order = np.arange(len(site_of))
+    batch = next(iter_batches(cubes, order, 10 ** 9, train=True))
+    mixed = 0
+    for k, i in enumerate(order):
+        codes = torch.unique(batch.reflectance[batch.batch == k]).tolist()
+        assert codes == [100.0 * (site_of[i] + 1)], (i, codes)
+        mixed += int((batch.batch == k).sum()) > 300
+    assert mixed == 12  # every leaf cube of sites A and B, none of C
+
+
+def test_nested_folders_and_links_are_found_and_duplicate_names_raise(tmp_path):
+    root = str(tmp_path / 'nest')
+    for sub in ('a', 'b/deep', 'c', 'd'):
+        os.makedirs(os.path.join(root, 'data', 'train', sub))
+    shutil.copy(BOX_TRAIN, os.path.join(root, 'data', 'train', 'top.ply'))
+    shutil.copy(BOX_TRAIN, os.path.join(root, 'data', 'train', 'a', 'x.ply'))
+    shutil.copy(BOX_TRAIN, os.path.join(root, 'data', 'train', 'b', 'deep', 'y.ply'))
+    os.symlink(BOX_TRAIN, os.path.join(root, 'data', 'train', 'c', 'z.ply'))
+    found = _plot_files(root, 'train')
+    assert [(os.path.basename(p), s) for p, s in found] == \
+        [('x.ply', 'a'), ('y.ply', 'b/deep'), ('z.ply', 'c'), ('top.ply', 'top')]
+    plots = _plots(root, 'train')
+    assert plots.site_names == ['a', 'b/deep', 'c', 'top']
+    shutil.copy(BOX_TRAIN, os.path.join(root, 'data', 'train', 'd', 'x.ply'))
+    with pytest.raises(ValueError, match='two plots named x'):
+        _plot_files(root, 'train')
+
+
+def test_validation_uses_the_same_capped_cubes_every_epoch(tmp_path, monkeypatch):
+    monkeypatch.setattr(trainer_module, 'VAL_CUBES', 2)
+    root = _make_root(tmp_path / 'valcap')
+    t = Trainer(_config(root, 'valcap', epochs=2), StandIn())
+    counts = np.bincount(t.val_cubes.plot_index)
+    assert counts.max() == 2 and len(t.val_cubes) == len(counts) * 2
+    before = (t.val_cubes.sizes.copy(), t.val_cubes.home.copy(), t.val_cubes.local.copy())
+    t.fit(stop_epoch=1)
+    after = (t.val_cubes.sizes, t.val_cubes.home, t.val_cubes.local)
+    assert all(np.array_equal(a, b) for a, b in zip(before, after))
+
 
 def test_schedule_steps_and_accumulation(tmp_path):
     root = _make_root(tmp_path / 'c')
@@ -291,13 +423,23 @@ def test_more_than_twenty_bad_batches_in_a_row_stop_the_run(tmp_path):
     root = _make_root(tmp_path / 'e')
     model = StandIn()
     model.poison = 10 ** 6
-    t = Trainer(_config(root, 'bad', epochs=2, accumulate=1), model)
+    t = Trainer(_config(root, 'bad', epochs=2, accumulate=1, cubes=100), model)
     try:
         t.fit(stop_epoch=1)
     except RuntimeError as err:
         assert 'non-finite' in str(err)
     else:
         raise AssertionError("no error")
+
+
+def test_resume_with_a_changed_plot_list_raises(tmp_path):
+    root = _make_root(tmp_path / 'changed')
+    extra = os.path.join(root, 'data', 'train', 'extra.ply')
+    shutil.copy(BOX_TRAIN, extra)
+    Trainer(_config(root, 'chg', epochs=2), StandIn()).fit(stop_epoch=1)
+    os.remove(extra)
+    with pytest.raises(ValueError, match='training plots'):
+        Trainer(_config(root, 'chg', epochs=2), StandIn(), resume=True)
 
 
 def test_validation_without_reflectance_uses_zero(tmp_path):
@@ -321,7 +463,7 @@ def test_resume_gives_the_same_state_as_a_straight_run(tmp_path):
     for key in ('model', 'live'):
         assert {k: v.shape for k, v in a[key].items()} == {k: v.shape for k, v in b[key].items()}
     assert a['epoch'] == b['epoch'] == 2
-    assert a['steps'] == b['steps'] and a['draws'] == b['draws']
+    assert a['steps'] == b['steps'] and a['plots'] == b['plots'] and a['n_home'] == b['n_home']
     assert straight.current_lr == resumed.current_lr
     assert straight.optimizer.param_groups[0]['lr'] == resumed.optimizer.param_groups[0]['lr']
     assert torch.allclose(a['memory'], b['memory'], atol=1e-6, equal_nan=True)  # nan: cells not drawn yet
@@ -333,7 +475,7 @@ def test_eval_plots_are_predicted_at_the_last_epoch(tmp_path):
     root = _make_root(tmp_path / 'h', eval_too=True)
     t = Trainer(_config(root, 'evalrun', epochs=1), StandIn())
     t.fit()
-    out = os.path.join(root, 'results', 'evalrun', 'test_tree-ptw.ply')
+    out = os.path.join(root, 'results', 'evalrun', 'val_tree-ptw.ply')
     assert os.path.getsize(out) > 0
     ckpt = torch.load(os.path.join(root, 'model', 'evalrun.pth'), weights_only=False)
     assert set(ckpt) == {'model', 'width'}
@@ -343,12 +485,12 @@ def test_real_network_trains_saves_and_predicts(tmp_path):
     """One epoch of the real network at its smallest width, then its own file loaded and used."""
     root = _make_root(tmp_path / 'i', eval_too=True)
     torch.manual_seed(0)
-    trainer = Trainer(_config(root, 'real', epochs=1, points=16384, width=32), PointsToWood(32))
+    trainer = Trainer(_config(root, 'real', epochs=1, cubes=30, points=16384, width=32), PointsToWood(32))
     before = [p.detach().clone() for p in trainer.model.parameters()]
     trainer.fit()
     moved = sum(bool((p != q).any()) for p, q in zip(trainer.model.parameters(), before))
     assert trainer.skipped == 0 and moved == len(before), f'only {moved} of {len(before)} weight sets learn'
     model = load_model(os.path.join(root, 'model', 'real.pth'), torch.device('cpu'))
     assert not model.training
-    table = load_file(os.path.join(root, 'results', 'real', 'test_tree-ptw.ply'))
-    assert len(table) == len(load_file(BOX_TEST)) and table['pwood'].between(0, 1).all()
+    table = load_file(os.path.join(root, 'results', 'real', 'val_tree-ptw.ply'))
+    assert len(table) == len(load_file(BOX_VAL)) and table['pwood'].between(0, 1).all()

@@ -1,8 +1,7 @@
 """Training loop: loss-weighted cubes, AdamW on one learning-rate curve, moving average of the weights,
-validation on test plots, per-epoch checkpoints, atomic saves."""
+validation on val plots, per-epoch checkpoints, atomic saves."""
 import copy
 import csv
-import glob
 import math
 import os
 import time
@@ -25,6 +24,7 @@ WEIGHT_DECAY = 0.01
 CLIP_NORM = 1.0
 AVERAGE_MAX = 0.999
 UNIFORM_FRACTION = 0.10    # first share of the epochs: cubes drawn uniformly
+VAL_CUBES = 200            # validation cubes per plot, the same ones every epoch
 MAX_BAD_RUN = 20           # consecutive skipped batches before the run stops
 LOG_EVERY = 25             # batches between progress lines
 OUTPUT_EVERY = 10          # epochs between predictions on data/eval
@@ -35,6 +35,7 @@ class Config:
     name: str
     root: str
     epochs: int
+    cubes: int
     points: int
     accumulate: int
     lr: float
@@ -57,19 +58,32 @@ def _cos(start, end, t):
     return end + (start - end) * (1 + math.cos(math.pi * t)) / 2
 
 
-def _plot_paths(root, split):
-    paths = sorted(glob.glob(os.path.join(root, 'data', split, '*.ply')))
-    if not paths and split != 'eval':
+def _plot_files(root, split):
+    """Sorted (path, site) of every .ply under data/<split>, sub-folders included (links to files
+    followed). The site is the plot's sub-folder, or the plot's own name for a plot directly in the split."""
+    base = os.path.join(root, 'data', split)
+    found = []
+    for folder, _, names in os.walk(base, followlinks=True):
+        rel = os.path.relpath(folder, base)
+        for name in names:
+            if name.endswith('.ply'):
+                stem = os.path.splitext(name)[0]
+                site = stem if rel == '.' else rel.replace(os.sep, '/')
+                found.append((os.path.join(folder, name), site))
+    if split != 'eval' and not found:
         raise ValueError(f"no .ply plots in data/{split}")
-    return paths
+    seen = {}
+    for path, _ in sorted(found):
+        stem = os.path.splitext(os.path.basename(path))[0]
+        if stem in seen:
+            raise ValueError(f"two plots named {stem} in data/{split}: {seen[stem]} and {path}")
+        seen[stem] = path
+    return sorted(found)
 
 
-def _plot_of_home(plots):
-    """Plot index of every global home cell id."""
-    table = np.zeros(plots.n_home, np.int64)
-    for i, plot in enumerate(plots.plots):
-        table[plot.home_offset:plot.home_offset + len(plot.home_cells)] = i
-    return table
+def _plots(root, split):
+    found = _plot_files(root, split)
+    return Plots([path for path, _ in found], labelled=True, sites=[site for _, site in found])
 
 
 def _atomic_save(obj, path):
@@ -87,12 +101,13 @@ class Trainer:
         self.average.requires_grad_(False)
         self.amp_on, self.amp_dtype = amp_for(self.device)
         self.scaler = torch.amp.GradScaler('cuda') if self.amp_on and self.amp_dtype == torch.float16 else None
-        self.train_plots = Plots(_plot_paths(cfg.root, 'train'), labelled=True)
-        self.test_plots = Plots(_plot_paths(cfg.root, 'test'), labelled=True)
-        self.eval_paths = _plot_paths(cfg.root, 'eval')
-        self.plot_of_home = torch.as_tensor(_plot_of_home(self.test_plots), device=self.device)
+        self.train_plots = _plots(cfg.root, 'train')
+        self.val_plots = _plots(cfg.root, 'val')
+        self.eval_paths = [path for path, _ in _plot_files(cfg.root, 'eval')]
+        self.plot_of_home = torch.as_tensor(self.val_plots.home_plot, device=self.device)
         self.capacity = min(CAP, cfg.points)
-        self.test_cubes = Cubes(self.test_plots, np.zeros((len(self.test_plots), 3), np.int64), self.capacity)
+        self.val_cubes = Cubes(self.val_plots, np.zeros((len(self.val_plots), 3), np.int64),
+                               self.capacity).per_plot(VAL_CUBES, SEED)
         os.makedirs(os.path.join(cfg.root, 'model'), exist_ok=True)
         self.out_dir = os.path.join(cfg.root, 'results', cfg.name)
         self.model_path = os.path.join(cfg.root, 'model', cfg.name + '.pth')
@@ -100,8 +115,9 @@ class Trainer:
         self.optimizer = torch.optim.AdamW(self.model.parameter_groups(WEIGHT_DECAY), lr=cfg.lr,
                                            fused=self.device.type == 'cuda')
         self.epoch, self.steps, self.best, self.skipped, self.bad_run = 0, 0, -1.0, 0, 0
-        self.draws = len(self._cut(0))  # every epoch draws this many cubes
-        self.sampler = Sampler(self.train_plots.n_home, self.draws)
+        self.draws = cfg.cubes  # cubes drawn per epoch
+        self.sampler = Sampler(self.train_plots, self.draws)
+        self.table_shown = False
         self.current_lr = schedule(0.0, cfg.lr)[0]
         if resume:
             if not os.path.exists(self.last_path):
@@ -143,6 +159,9 @@ class Trainer:
         rng = np.random.default_rng(SEED + 10_000 + self.epoch)
         uniform = self.epoch < UNIFORM_FRACTION * self.cfg.epochs
         order = self.sampler.draw(cubes, uniform, rng)
+        if not self.table_shown:
+            self._print_sites(cubes)
+            self.table_shown = True
         cube_sum = torch.zeros(self.train_plots.n_home, dtype=torch.float64, device=self.device)
         cube_n = torch.zeros_like(cube_sum)
         self.model.train()
@@ -229,11 +248,11 @@ class Trainer:
         self.average.eval()
         result = {}
         for with_refl in (True, False):
-            n = len(self.test_plots)
+            n = len(self.val_plots)
             tp = torch.zeros(n, dtype=torch.float64, device=self.device)
             fp, fn = torch.zeros_like(tp), torch.zeros_like(tp)
-            order = np.arange(len(self.test_cubes))
-            for batch in iter_batches(self.test_cubes, order, self.cfg.points, train=False):
+            order = np.arange(len(self.val_cubes))
+            for batch in iter_batches(self.val_cubes, order, self.cfg.points, train=False):
                 batch = batch.to(self.device)
                 if not with_refl:
                     batch.reflectance = torch.zeros_like(batch.reflectance)
@@ -248,9 +267,19 @@ class Trainer:
                 'iou': (tp / (tp + fp + fn).clamp(min=1)).cpu().numpy(),
                 'prec': (tp / (tp + fp).clamp(min=1)).cpu().numpy(),
                 'rec': (tp / (tp + fn).clamp(min=1)).cpu().numpy()}
-        return {'plots': [p.name for p in self.test_plots.plots],
+        return {'plots': [p.name for p in self.val_plots.plots],
                 'iou_refl': float(result['refl']['iou'].mean()),
                 'iou_norefl': float(result['norefl']['iou'].mean()), **result}
+
+    def _print_sites(self, cubes):
+        plots = self.train_plots
+        print(f"training sites: {len(plots.site_names)}, plots {len(plots)}, cubes per epoch {self.draws}")
+        print(f"  {'site':<28}{'plots':>6}{'cubes':>9}{'with brightness':>17}", flush=True)
+        for s, name in enumerate(plots.site_names):
+            mine = cubes.site == s
+            n_plots = sum(p.site == s for p in plots.plots)
+            bright = np.mean(cubes.bright[mine]) if mine.any() else 0.0
+            print(f"  {name:<28}{n_plots:6d}{int(mine.sum()):9d}{100 * bright:15.0f} %", flush=True)
 
     def _report(self, stats, val, seconds):
         lr = self.current_lr
@@ -291,17 +320,24 @@ class Trainer:
         return {'model': self.average.state_dict(), 'width': self.cfg.width,
                 'live': self.model.state_dict(), 'optimizer': self.optimizer.state_dict(),
                 'scaler': self.scaler.state_dict() if self.scaler else None,
-                'epoch': self.epoch, 'steps': self.steps, 'draws': self.draws,
-                'memory': self.sampler.memory, 'best': self.best, 'skipped': self.skipped}
+                'epoch': self.epoch, 'steps': self.steps, 'plots': self._plot_list(),
+                'n_home': self.train_plots.n_home, 'memory': self.sampler.memory,
+                'best': self.best, 'skipped': self.skipped}
+
+    def _plot_list(self):
+        """(site, name) of every training plot, in order: the sampler memory is tied to it."""
+        return [(self.train_plots.site_names[p.site], p.name) for p in self.train_plots.plots]
 
     def _load(self, path):
         state = torch.load(path, map_location=self.device)
+        if [tuple(p) for p in state['plots']] != self._plot_list() or state['n_home'] != self.train_plots.n_home:
+            raise ValueError(f"--resume: the training plots or their home cells changed since {path}; "
+                             "the sampler memory does not fit them")
         self.model.load_state_dict(state['live'])
         self.average.load_state_dict(state['model'])
         self.optimizer.load_state_dict(state['optimizer'])
         if self.scaler and state['scaler']:
             self.scaler.load_state_dict(state['scaler'])
-        self.epoch, self.steps, self.draws = state['epoch'], state['steps'], state['draws']
+        self.epoch, self.steps = state['epoch'], state['steps']
         self.best, self.skipped = state['best'], state['skipped']
         self.sampler.memory = state['memory']
-        self.sampler.draws = self.draws

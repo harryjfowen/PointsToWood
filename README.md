@@ -76,21 +76,44 @@ Input: `.ply`, `.las`, `.laz` or `.pcd`. Each plot is read in blocks and thinned
 
 ## Training
 
-Put the plots in three folders as `.ply` files: `data/train/` and `data/test/` (both need a label column) and `data/eval/` (may be empty). No preprocessing step is needed.
+Labelled plots go into three folders, one sub-folder per site (`data/train/<site>/<plot>.ply`). No preprocessing step is needed.
+
+| Folder | What it is for |
+|---|---|
+| `data/train` | learned from; every site is drawn equally often, whatever its size |
+| `data/val` | scored every epoch; picks the best model |
+| `data/eval` | written out as classified plots every 10 epochs, for looking at; never used to choose anything |
+
+To sort a plot library with a `metadata.csv` into these folders (links, nothing is copied except plots divided by trees):
 
 ```bash
-python train.py --name ptw3 --epochs 300 --points 32768 --accumulate 8 --lr 1e-3
+python split_library.py path/to/library
+```
+
+Which plots are held out is listed at the top of `split_library.py`. Then train:
+
+```bash
+python train.py --name ptw3
 python train.py --name ptw3 --resume            # carry on after a stop (repeat any options you changed)
 ```
 
-Options: `--name` (default `ptw3`), `--epochs` (300), `--points` (points per batch, 32768), `--accumulate` (batches per optimiser step, 8), `--lr` (1e-3), `--resume`, `--wandb`.
+| Option | Default | Meaning |
+|---|---|---|
+| `--name` | `ptw3` | name of the run |
+| `--epochs` | 100 | epochs |
+| `--cubes` | 4000 | cubes drawn per epoch |
+| `--points` | 32768 | points per batch |
+| `--accumulate` | 8 | batches per optimiser step |
+| `--lr` | 1e-3 | highest learning rate |
+| `--resume` | off | carry on from the last epoch |
+| `--wandb` | off | log to Weights & Biases |
 
-Each epoch the test plots are scored (wood IoU, precision and recall, with and without reflectance). The best model by mean wood IoU is saved to `model/<name>.pth`; `model/<name>-last.pth` holds the state to resume from. Every 10 epochs and at the end, the eval plots are predicted into `results/<name>/`, and one CSV line per epoch is written there too.
+Each epoch up to 200 fixed cubes of every validation plot are scored (wood IoU, precision and recall, with and without reflectance). The best model by mean wood IoU is saved to `model/<name>.pth`; `model/<name>-last.pth` holds the state to resume from. The eval plots and one CSV line per epoch go to `results/<name>/`.
 
 One full batch needs roughly 8 GB for training (measured on a CPU in 16 bit), so a 16 GB GPU should do. Time your own card first; the script also shows whether `torch.compile` would help:
 
 ```bash
-python tests/speed.py data/train/some_plot.ply
+python tests/speed.py data/train/some_site/some_plot.ply
 ```
 
 If the GPU runs out of memory, lower `--points` (for example to 16384): the cubes are then cut smaller too.
