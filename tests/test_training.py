@@ -580,13 +580,14 @@ def test_real_network_trains_saves_and_predicts(tmp_path):
 def test_auto_batch_sizes_to_vram_and_keeps_step_budget():
     assert auto_batch('cpu') == (32768, 8)
     assert auto_batch('cuda', vram_gb=8.0) == (32768, 8)
-    assert auto_batch('cuda', vram_gb=16.0) == (65536, 4)
-    assert auto_batch('cuda', vram_gb=22.0) == (98304, 3)
+    assert auto_batch('cuda', vram_gb=16.0) == (81920, 3)
+    assert auto_batch('cuda', vram_gb=22.0) == (114688, 2)
     assert auto_batch('cuda', vram_gb=80.0) == (262144, 1)
-    assert auto_training_batch('cuda', vram_gb=16.0) == (65536, 4, True)
-    assert auto_training_batch('cuda', vram_gb=22.5) == (32768, 8, False)
-    assert auto_training_batch('cuda', vram_gb=40.0) == (65536, 4, False)
-    assert auto_training_batch('cuda', vram_gb=80.0) == (147456, 2, False)
+    assert auto_training_batch('cuda', vram_gb=8.0) == (32768, 8, True)
+    assert auto_training_batch('cuda', vram_gb=16.0) == (49152, 5, False)
+    assert auto_training_batch('cuda', vram_gb=22.5) == (81920, 3, False)
+    assert auto_training_batch('cuda', vram_gb=40.0) == (163840, 2, False)
+    assert auto_training_batch('cuda', vram_gb=80.0) == (262144, 1, False)
 
 
 def test_score_cubes_preserves_sparse_twigs_and_skips_polluted_draws(tmp_path):

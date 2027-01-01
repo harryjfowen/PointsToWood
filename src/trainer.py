@@ -31,9 +31,9 @@ LOG_EVERY = 25             # batches between progress lines
 OUTPUT_EVERY = 25          # epochs between written val and eval plots (always written at last epoch)
 TARGET_STEP_POINTS = CAP * 8
 BATCH_UNIT = 16384         # granularity when sizing batch points to GPU VRAM
-GB_PER_UNIT = 2.3          # with activation checkpointing (~4.9 GB for 32,768 pts)
-GB_PER_UNIT_NO_CKPT = 5.5  # without activation checkpointing (~11 GB for 32,768 pts, ~30% faster)
-NO_CKPT_MIN_VRAM_GB = 18.0 # disable checkpointing automatically on >=18 GB GPUs (L4/3090/4090/A100/H100)
+GB_PER_UNIT = 2.0          # with activation checkpointing (~3.9 GB compiled for 32,768 pts)
+GB_PER_UNIT_NO_CKPT = 2.6  # without activation checkpointing (~5.3 GB compiled for 32,768 pts, 1.4x faster)
+NO_CKPT_MIN_VRAM_GB = 12.0 # disable checkpointing automatically on >=12 GB GPUs
 VRAM_FRACTION = 0.68       # target ~68% of VRAM to leave safe headroom for dense cubes and compile
 
 
