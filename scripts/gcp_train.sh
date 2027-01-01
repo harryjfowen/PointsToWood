@@ -22,7 +22,7 @@ cd "$(dirname "$0")/.."
 
 PROJECT=${PROJECT:-isle-of-man-514212}
 VM=${VM:-ptw3-train}
-TYPE=${TYPE:-g2-standard-12}
+TYPE=${TYPE:-g2-standard-8}
 SPOT=${SPOT:-1}
 DISK_GB=${DISK_GB:-200}
 MAX=${MAX:-30h}
