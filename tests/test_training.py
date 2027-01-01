@@ -584,10 +584,10 @@ def test_auto_batch_sizes_to_vram_and_keeps_step_budget():
     assert auto_batch('cuda', vram_gb=22.0) == (114688, 2)
     assert auto_batch('cuda', vram_gb=80.0) == (262144, 1)
     assert auto_training_batch('cuda', vram_gb=8.0) == (32768, 8, True)
-    assert auto_training_batch('cuda', vram_gb=16.0) == (49152, 5, False)
-    assert auto_training_batch('cuda', vram_gb=22.5) == (81920, 3, False)
-    assert auto_training_batch('cuda', vram_gb=40.0) == (163840, 2, False)
-    assert auto_training_batch('cuda', vram_gb=80.0) == (262144, 1, False)
+    assert auto_training_batch('cuda', vram_gb=16.0) == (32768, 8, False)
+    assert auto_training_batch('cuda', vram_gb=22.5) == (65536, 4, False)
+    assert auto_training_batch('cuda', vram_gb=40.0) == (114688, 2, False)
+    assert auto_training_batch('cuda', vram_gb=80.0) == (229376, 1, False)
 
 
 def test_score_cubes_preserves_sparse_twigs_and_skips_polluted_draws(tmp_path):
