@@ -29,20 +29,29 @@ python predict.py your_plot.ply
 
 Output: `your_plot-ptw.ply` beside the input, with all input columns plus `prediction` (0 = leaf, 1 = wood) and `pwood` (0.0–1.0). The whole plot is processed in one pass.
 
-Version 3.0 has not been trained yet, so no weights are shipped: train a model first (below). Models from version 2.0 do not load here; they stay on the `version2.0` branch.
+> **Status:** version 3.0 is in development. It has not been trained or run on a GPU yet, so no weights are included: train a model first (see [Training](#training)). Trained version 2.0 models do not load here; use them on the `version2.0` branch.
+
+### What is new in 3.0
+
+- **One plot in, one plot out.** No voxel folders and no preprocessing, for prediction or training.
+- **Reflectance steers the network.** It decides which neighbours count, and separate directions are kept for bright and dim points.
+- **Features follow lines.** They are passed along the local bright and dim lines, on the way down and on the way back up.
+- **Exact neighbours within a fixed radius**, with an NVIDIA Warp hash grid.
+- **A new loss:** cross entropy, wood overlap (Lovász), and a contrast between wood and the leaf next to it.
+- **Training can be stopped and resumed.**
 
 ---
 
 ## Installation
 
-**Requirements:** Linux, CUDA 12.9 for GPU training, conda or mamba. Prediction also runs on a CPU.
+**Requirements:** Linux, [Miniconda](https://docs.conda.io/en/latest/miniconda.html) in `~/miniconda3` with `mamba`, and an NVIDIA driver that supports CUDA 12.9 for training on a GPU. Prediction also runs on a CPU, slowly.
 
 ```bash
 bash install.sh
 conda activate ptw
 ```
 
-The script creates a `ptw` conda environment with Python 3.11, PyTorch, NVIDIA Warp and the packages in `install.sh`. `wandb` is optional (for `train.py --wandb`).
+The script creates a `ptw` conda environment with Python 3.11, PyTorch 2.8.0, NVIDIA Warp and the packages in `install.sh`. `wandb` is optional (for `train.py --wandb`).
 
 ---
 
@@ -61,7 +70,7 @@ python predict.py plot1.ply plot2.ply --out results
 | `--no-reflectance` | off | ignore reflectance |
 | `--threshold` | 0.5 | wood threshold on `pwood` |
 
-Each plot is read in blocks and thinned to its brightest return per 2 cm cell. LAS and LAZ files are read too: reflectance comes from an extra dimension whose name contains `refl`, else from `intensity` (an all-zero intensity counts as no reflectance). The output is always a PLY. If a plot has no reflectance, predict.py says that the result is based on shape alone. The run prints the time of each step and the points per second.
+Input: `.ply`, `.las`, `.laz` or `.pcd`. Each plot is read in blocks and thinned to its brightest return per 2 cm cell. LAS and LAZ files are read too: reflectance comes from an extra dimension whose name contains `refl`, else from `intensity` (an all-zero intensity counts as no reflectance). The output is always a PLY. If a plot has no reflectance, predict.py says that the result is based on shape alone. The run prints the time of each step and the points per second.
 
 ---
 
@@ -71,7 +80,7 @@ Put the plots in three folders as `.ply` files: `data/train/` and `data/test/` (
 
 ```bash
 python train.py --name ptw3 --epochs 300 --points 32768 --accumulate 8 --lr 1e-3
-python train.py --name ptw3 --resume            # carry on after a stop
+python train.py --name ptw3 --resume            # carry on after a stop (repeat any options you changed)
 ```
 
 Options: `--name` (default `ptw3`), `--epochs` (300), `--points` (points per batch, 32768), `--accumulate` (batches per optimiser step, 8), `--lr` (1e-3), `--resume`, `--wandb`.
@@ -94,7 +103,7 @@ If the GPU runs out of memory, lower `--points` (for example to 16384): the cube
 2. Cutting: the plot is cut into 2 m cubes, halved where they hold more than 32,768 points, with a 16 cm margin. The margin gives context; every point is answered exactly once.
 3. Scales: the network works on cells of 3.2, 5.2 and 8.5 cm (0.02 m times 1.618 per level). Neighbours are all points within 2.5 cells, found exactly with a hash grid (NVIDIA Warp); features are gathered from the nearest 32.
 4. Reflectance: values are turned into a rank within the plot (-1 to 1). The rank steers which neighbours are gathered and the directions they are weighted by.
-5. Following: features are passed on between neighbouring cells along the local bright line (half the channels) and the local dim line (the other half), so a scanner with inverted brightness still works. The decoder does the same once at 5.2 and 3.2 cm, so the wider view travels along a twig instead of filling a box.
+5. Following: features are passed on between neighbouring cells along the local bright line (half the channels) and the local dim line (the other half), so the network does not rely on wood being the brighter class. The decoder does the same once at 5.2 and 3.2 cm, so the wider view travels along a twig instead of filling a box.
 6. Loops and fine step: the blocks of the 5.2 cm stage run four times with shared weights and a learned offset per loop; a last step at 2 cm gives each point its own answer.
 7. Decoder and norms: features are copied back cell by cell; every norm acts on one point alone, so a cube's answer never depends on the other cubes in the batch.
 8. Loss: binary cross entropy on core points, a Lovász overlap term for the wood class, and a contrastive boundary term (weight 0.1) at the 2 cm point, 3.2 cm and 5.2 cm levels.
@@ -110,6 +119,10 @@ Free for academic research, personal use, and non-commercial applications. Comme
 ---
 
 ## References
+
+<sub>Berman, M., Triki, A. R. and Blaschko, M. B. (2018). The Lovász-Softmax Loss: A Tractable Surrogate for the Optimization of the Intersection-Over-Union Measure in Neural Networks. CVPR. https://doi.org/10.1109/CVPR.2018.00464</sub>
+
+<sub>Tang, L. et al. (2022). Contrastive Boundary Learning for Point Cloud Segmentation. CVPR. https://doi.org/10.1109/CVPR52688.2022.00830</sub>
 
 <sub>Mspace Lab (2024) ForestSemantic: A Dataset for Semantic Learning of Forest from Close-Range Sensing. Zenodo. https://doi.org/10.5281/zenodo.13285640.</sub>
 
