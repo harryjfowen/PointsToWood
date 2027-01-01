@@ -133,6 +133,46 @@ class _Cut:
         self.plot, self.point, self.ptr, self.core, self.centre = plot, point, ptr, core, centre
 
 
+def _cut_one(index, plot, offset, capacity):
+    """Cut one plot into cubes at `offset`; returns (_Cut, field dict) or None if empty."""
+    point, ptr, is_core, box = cut_cubes(plot.cell, offset=tuple(int(v) for v in offset), capacity=capacity)
+    counts = np.diff(ptr).astype(np.int64)
+    if len(counts) == 0:
+        return None
+    cube = np.repeat(np.arange(len(counts)), counts)
+    core = np.asarray(is_core, bool)
+    n_core = np.bincount(cube, weights=core, minlength=len(counts))
+    # Home cell: the 2 m cell that holds most core points of the cube.
+    key = cube[core] * len(plot.home_cells) + plot.home_inv[point[core]]
+    uk, uc = np.unique(key, return_counts=True)
+    ucube, uhome = uk // len(plot.home_cells), uk % len(plot.home_cells)
+    order = np.lexsort((-uc, ucube))
+    ucube, uhome = ucube[order], uhome[order]
+    first = np.ones(len(ucube), bool)
+    first[1:] = ucube[1:] != ucube[:-1]
+    home = np.full(len(counts), -1, np.int64)
+    home[ucube[first]] = uhome[first]
+    keep = n_core >= 1                       # cubes without core points score nothing
+    if not keep.any():
+        return None
+    kept = keep[cube]
+    local = np.cumsum(keep) - 1              # index of each kept cube within this plot's cut
+    sizes = counts[keep]
+    centre = (box[keep, 0::2] + box[keep, 1::2]) / 2.0 * SPACING
+    share = np.bincount(local[cube[kept]], weights=plot.label[point[kept]], minlength=len(sizes)) / sizes
+    cut_obj = _Cut(plot, point[kept].astype(np.int32), np.concatenate([[0], np.cumsum(sizes)]), core[kept], centre)
+    n = len(sizes)
+    return cut_obj, {
+        'sizes': sizes,
+        'home': home[keep] + plot.home_offset,
+        'share': share,
+        'site': np.full(n, plot.site, np.int32),
+        'bright': np.full(n, plot.bright),
+        'plot_index': np.full(n, index, np.int32),
+        'local': np.arange(n, dtype=np.int32),
+    }
+
+
 class Cubes:
     """The cubes of the plots at one cut. Nothing is copied from the plots: each plot keeps index
     arrays, and cube(i) builds one cube's tensors. Each cube holds at most `capacity` points. Per cube:
@@ -144,45 +184,22 @@ class Cubes:
         self.plots, self.capacity = plots, capacity
         self.cuts = []
         parts = {k: [] for k in self.FIELDS}
-        for index, (plot, offset) in enumerate(zip(plots.plots, offsets)):
-            point, ptr, is_core, box = cut_cubes(plot.cell, offset=tuple(int(v) for v in offset),
-                                                 capacity=capacity)
-            counts = np.diff(ptr).astype(np.int64)
-            if len(counts) == 0:
+        jobs = [(index, plot, offset, capacity) for index, (plot, offset) in enumerate(zip(plots.plots, offsets))]
+        workers = min(len(jobs), os.cpu_count() or 1, 12)
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                results = list(pool.map(lambda j: _cut_one(*j), jobs))
+        else:
+            results = [_cut_one(*j) for j in jobs]
+        for res in results:
+            if res is None:
                 continue
-            cube = np.repeat(np.arange(len(counts)), counts)
-            core = np.asarray(is_core, bool)
-            n_core = np.bincount(cube, weights=core, minlength=len(counts))
-            # Home cell: the 2 m cell that holds most core points of the cube.
-            key = cube[core] * len(plot.home_cells) + plot.home_inv[point[core]]
-            uk, uc = np.unique(key, return_counts=True)
-            ucube, uhome = uk // len(plot.home_cells), uk % len(plot.home_cells)
-            order = np.lexsort((-uc, ucube))
-            ucube, uhome = ucube[order], uhome[order]
-            first = np.ones(len(ucube), bool)
-            first[1:] = ucube[1:] != ucube[:-1]
-            home = np.full(len(counts), -1, np.int64)
-            home[ucube[first]] = uhome[first]
-            keep = n_core >= 1                       # cubes without core points score nothing
-            if not keep.any():
-                continue
-            kept = keep[cube]
-            local = np.cumsum(keep) - 1              # index of each kept cube within this plot's cut
-            sizes = counts[keep]
-            centre = (box[keep, 0::2] + box[keep, 1::2]) / 2.0 * SPACING
-            share = np.bincount(local[cube[kept]], weights=plot.label[point[kept]],
-                                minlength=len(sizes)) / sizes
-            self.cuts.append(_Cut(plot, point[kept].astype(np.int32),
-                                  np.concatenate([[0], np.cumsum(sizes)]), core[kept], centre))
-            n = len(sizes)
-            parts['sizes'].append(sizes)
-            parts['home'].append(home[keep] + plot.home_offset)
-            parts['share'].append(share)
-            parts['site'].append(np.full(n, plot.site, np.int32))
-            parts['bright'].append(np.full(n, plot.bright))
-            parts['plot_index'].append(np.full(n, index, np.int32))
-            parts['cut'].append(np.full(n, len(self.cuts) - 1, np.int32))
-            parts['local'].append(np.arange(n, dtype=np.int32))
+            cut_obj, fields = res
+            cut_idx = len(self.cuts)
+            self.cuts.append(cut_obj)
+            for k, v in fields.items():
+                parts[k].append(v)
+            parts['cut'].append(np.full(len(fields['sizes']), cut_idx, np.int32))
         if not parts['sizes']:
             raise ValueError("no cube with core points in this cut")
         for k in self.FIELDS:

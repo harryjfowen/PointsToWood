@@ -24,7 +24,7 @@ from src.data import CACHE_EXT, Plots, Cubes, Sampler, iter_batches, near_miss, 
 from src.io import load_file, save_file
 from src.model import PointsToWood, load_model
 from src.stream import cut_cubes, SPACING
-from src.trainer import Config, Trainer, auto_batch, schedule, _plot_files, _plots
+from src.trainer import Config, Trainer, auto_batch, auto_training_batch, schedule, _plot_files, _plots
 
 WORK = tempfile.mkdtemp(prefix='p2w_training_')
 
@@ -583,6 +583,10 @@ def test_auto_batch_sizes_to_vram_and_keeps_step_budget():
     assert auto_batch('cuda', vram_gb=16.0) == (65536, 4)
     assert auto_batch('cuda', vram_gb=22.0) == (98304, 3)
     assert auto_batch('cuda', vram_gb=80.0) == (262144, 1)
+    assert auto_training_batch('cuda', vram_gb=16.0) == (65536, 4, True)
+    assert auto_training_batch('cuda', vram_gb=22.5) == (32768, 8, False)
+    assert auto_training_batch('cuda', vram_gb=40.0) == (65536, 4, False)
+    assert auto_training_batch('cuda', vram_gb=80.0) == (147456, 2, False)
 
 
 def test_score_cubes_preserves_sparse_twigs_and_skips_polluted_draws(tmp_path):

@@ -177,19 +177,18 @@ class LineConv(nn.Module):
             M_bright = _direction_tensor(u, other * _strength_weights(self.steer_beta[0], r_all, dst, n), dst, n)
             M_dim = _direction_tensor(u, other * _strength_weights(self.steer_beta[2], r_all, dst, n), dst, n)
 
-            readings = []
-            for sigma in SIGMAS:
-                for g in range(3):
-                    e = self.steer_beta[g] * r_all - (dist / sigma).pow(2) / 2.0
-                    top = scatter_max(e, dst, dim=0, dim_size=n)[0][dst]
-                    w_r = torch.exp(e - top)
-                    num = scatter_add(w_r * r_all, dst, dim=0, dim_size=n)
-                    den_r = scatter_add(w_r, dst, dim=0, dim_size=n)
-                    readings.append(num / den_r.clamp(min=1e-30))
+            beta_r = r_all.unsqueeze(1) * self.steer_beta.unsqueeze(0)
+            d_term = torch.stack([-(dist / sigma).pow(2) / 2.0 for sigma in SIGMAS], dim=1)
+            e = (beta_r.unsqueeze(1) + d_term.unsqueeze(2)).reshape(-1, len(SIGMAS) * 3)
+            top = scatter_max(e, dst, dim=0, dim_size=n)[0][dst]
+            w_r = torch.exp(e - top)
+            num = scatter_add(w_r * r_all.unsqueeze(1), dst, dim=0, dim_size=n)
+            den_r = scatter_add(w_r, dst, dim=0, dim_size=n)
+            readings_mat = num / den_r.clamp(min=1e-30)
             entries = M_bright.reshape(n, 9)[:, [0, 1, 2, 4, 5, 8]]
             n_other = scatter_add(other, dst, dim=0, dim_size=n)
             mean_dist = scatter_add(other * dist, dst, dim=0, dim_size=n) / n_other.clamp(min=1.0)
-            summary = torch.cat([eig3(M_geom), eig3(M_bright), eig3(M_dim), torch.stack(readings, dim=1),
+            summary = torch.cat([eig3(M_geom), eig3(M_bright), eig3(M_dim), readings_mat,
                                  entries, p_out[:, 4:5].to(u.dtype), mean_dist.unsqueeze(1)], dim=1)
             summary = torch.nan_to_num(summary, nan=0.0, posinf=0.0, neginf=0.0)
             agg = torch.nan_to_num(agg.transpose(1, 2).reshape(n, -1), nan=0.0)

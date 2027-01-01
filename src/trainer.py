@@ -10,9 +10,10 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
+from src.conv import LineConv
 from src.data import CACHE_EXT, SYNTHETIC, Plots, Cubes, Sampler, iter_batches, near_miss, prefetch, _plot_stem
 from src.loss import FEW_WOOD, segmentation_loss
-from src.model import Block
+from src.model import Block, Up
 from src.stream import predict_plot, amp_for, CORE, CAP
 
 SEED = 141190
@@ -27,10 +28,12 @@ UNIFORM_FRACTION = 0.10    # first and last share of the epochs: cubes drawn uni
 VAL_CUBES = 60             # validation cubes per plot, the same ones every epoch
 MAX_BAD_RUN = 20           # consecutive skipped batches before the run stops
 LOG_EVERY = 25             # batches between progress lines
-OUTPUT_EVERY = 10          # epochs between written val and eval plots
+OUTPUT_EVERY = 25          # epochs between written val and eval plots (always written at last epoch)
 TARGET_STEP_POINTS = CAP * 8
 BATCH_UNIT = 16384         # granularity when sizing batch points to GPU VRAM
-GB_PER_UNIT = 2.3          # measured ~4.9 GB for 32,768 pts (~0.5 GB fixed + ~2.2 GB per 16k pts)
+GB_PER_UNIT = 2.3          # with activation checkpointing (~4.9 GB for 32,768 pts)
+GB_PER_UNIT_NO_CKPT = 5.5  # without activation checkpointing (~11 GB for 32,768 pts, ~30% faster)
+NO_CKPT_MIN_VRAM_GB = 18.0 # disable checkpointing automatically on >=18 GB GPUs (L4/3090/4090/A100/H100)
 VRAM_FRACTION = 0.68       # target ~68% of VRAM to leave safe headroom for dense cubes and compile
 
 
@@ -46,9 +49,10 @@ class Config:
     width: int
     wandb: bool
     compile: bool = False
+    checkpoint: bool = True
 
 
-def auto_batch(device, vram_gb=None):
+def auto_batch(device, vram_gb=None, checkpoint=True):
     """Pick (points, accumulate) to fill ~68% of GPU VRAM while keeping effective step size near
     TARGET_STEP_POINTS. Individual cubes remain capped at CAP (32,768); larger `points` packs more cubes."""
     dev = torch.device(device)
@@ -56,11 +60,24 @@ def auto_batch(device, vram_gb=None):
         if dev.type != 'cuda':
             return CAP, TARGET_STEP_POINTS // CAP
         vram_gb = torch.cuda.get_device_properties(dev).total_memory / 2 ** 30
+    gb_per_unit = GB_PER_UNIT if checkpoint else GB_PER_UNIT_NO_CKPT
     usable_gb = max(0.0, VRAM_FRACTION * vram_gb - 0.5)
-    units = max(1, int(usable_gb // GB_PER_UNIT))
+    units = max(1, int(usable_gb // gb_per_unit))
     points = min(TARGET_STEP_POINTS, units * BATCH_UNIT)
     accumulate = max(1, round(TARGET_STEP_POINTS / points))
     return points, accumulate
+
+
+def auto_training_batch(device, vram_gb=None, checkpoint=None):
+    """Choose (points, accumulate, checkpoint). On >=18 GB GPUs, turns off activation checkpointing by
+    default to avoid recomputing forward passes during backward (~25-35% faster)."""
+    dev = torch.device(device)
+    if vram_gb is None and dev.type == 'cuda':
+        vram_gb = torch.cuda.get_device_properties(dev).total_memory / 2 ** 30
+    if checkpoint is None:
+        checkpoint = not (vram_gb is not None and vram_gb >= NO_CKPT_MIN_VRAM_GB)
+    points, accumulate = auto_batch(dev, vram_gb=vram_gb, checkpoint=checkpoint)
+    return points, accumulate, checkpoint
 
 
 def schedule(progress, lr):
@@ -150,11 +167,19 @@ class Trainer:
             if not os.path.exists(self.last_path):
                 raise FileNotFoundError(f"--resume: {self.last_path} does not exist")
             self._load(self.last_path)
+        if hasattr(self.model, 'checkpointing'):
+            self.model.checkpointing = cfg.checkpoint
         if cfg.compile and self.device.type == 'cuda':
-            for net in (self.model, self.average):
-                for module in net.modules():
-                    if isinstance(module, Block):
-                        module.compile(dynamic=True)
+            for module in self.model.modules():
+                if isinstance(module, (Block, Up)):
+                    module.compile(dynamic=True)
+                elif isinstance(module, LineConv):
+                    module.local.compile(dynamic=True)
+                    module.flash.compile(dynamic=True)
+            for attr in ('fine', 'head', 'refine'):
+                sub = getattr(self.model, attr, None)
+                if sub is not None:
+                    sub.compile(dynamic=True)
         if cfg.wandb:
             import wandb
             wandb.init(project='pointstowood', name=cfg.name, config=vars(cfg))
@@ -287,29 +312,34 @@ class Trainer:
     @torch.no_grad()
     def validate(self):
         """Per plot IoU, precision, recall, F1 and balanced accuracy on core points: with reflectance,
-        then with it set to 0."""
+        then with it set to 0. Each batch is packed and transferred once for both passes."""
         self.average.eval()
-        result = {}
-        for with_refl in (True, False):
-            n = len(self.val_plots)
-            tp = torch.zeros(n, dtype=torch.float64, device=self.device)
-            fp, fn, tn = torch.zeros_like(tp), torch.zeros_like(tp), torch.zeros_like(tp)
-            order = np.arange(len(self.val_cubes))
-            for batch in iter_batches(self.val_cubes, order, self.cfg.points, train=False):
-                batch = batch.to(self.device)
-                if not with_refl:
+        n = len(self.val_plots)
+        stats = {k: [torch.zeros(n, dtype=torch.float64, device=self.device) for _ in range(4)]
+                 for k in ('refl', 'norefl')}
+        on_gpu = self.device.type == 'cuda'
+        order = np.arange(len(self.val_cubes))
+        batches = iter_batches(self.val_cubes, order, self.cfg.points, train=False, pin=on_gpu)
+        for batch in (prefetch(batches) if on_gpu else batches):
+            batch = batch.to(self.device)
+            truth, core = batch.y > 0.5, batch.core
+            plot = self.plot_of_home[batch.home[batch.batch]]
+            for key, zero_refl in (('refl', False), ('norefl', True)):
+                if zero_refl:
                     batch.reflectance = torch.zeros_like(batch.reflectance)
                 with torch.autocast(device_type=self.device.type, dtype=self.amp_dtype, enabled=self.amp_on):
                     logits = self.average(batch)
-                pred, truth, core = logits.float() > 0, batch.y > 0.5, batch.core
-                plot = self.plot_of_home[batch.home[batch.batch]]
+                pred = logits.float() > 0
+                tp, fp, fn, tn = stats[key]
                 tp.index_add_(0, plot, (pred & truth & core).double())
                 fp.index_add_(0, plot, (pred & ~truth & core).double())
                 fn.index_add_(0, plot, (~pred & truth & core).double())
                 tn.index_add_(0, plot, (~pred & ~truth & core).double())
+        result = {}
+        for key, (tp, fp, fn, tn) in stats.items():
             rec = tp / (tp + fn).clamp(min=1)
             tnr = tn / (tn + fp).clamp(min=1)
-            result['refl' if with_refl else 'norefl'] = {
+            result[key] = {
                 'iou': (tp / (tp + fp + fn).clamp(min=1)).cpu().numpy(),
                 'prec': (tp / (tp + fp).clamp(min=1)).cpu().numpy(),
                 'rec': rec.cpu().numpy(),

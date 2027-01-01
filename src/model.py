@@ -189,8 +189,9 @@ def _kaiming(layer):
 class PointsToWood(nn.Module):
     """Wood/leaf segmentation of TLS points. forward(batch) -> logits [N]."""
 
-    def __init__(self, width=128):
+    def __init__(self, width=128, checkpointing=True):
         super().__init__()
+        self.checkpointing = checkpointing
         if width < 32:
             raise ValueError('width must be 32 or more: 32 channels of the first stage hold the brightness summary')
         c1, c2, c3 = int(width * 1.5), 2 * width, 3 * width
@@ -233,7 +234,8 @@ class PointsToWood(nn.Module):
 
     def forward(self, batch):
         pos, refl, b = batch.pos, batch.reflectance, batch.batch
-        run = (lambda f, *a: checkpoint(f, *a, use_reentrant=False)) if self.training else (lambda f, *a: f(*a))
+        use_ckpt = self.training and self.checkpointing
+        run = (lambda f, *a: checkpoint(f, *a, use_reentrant=False)) if use_ckpt else (lambda f, *a: f(*a))
         x1, pos1, b1, refl1, cl1, g1 = self._run_stage(self.stage1, None, pos, b, refl, run)
         x2, pos2, b2, refl2, cl2, g2 = self._run_stage(self.stage2, x1, pos1, b1, refl1, run)
         x3, _, _, _, cl3, _ = self._run_stage(self.stage3, x2, pos2, b2, refl2, run)

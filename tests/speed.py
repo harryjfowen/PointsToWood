@@ -12,9 +12,10 @@ import numpy as np
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from src.conv import LineConv
 from src.data import Cubes, Plots, iter_batches
 from src.loss import segmentation_loss
-from src.model import CELL, RADIUS, RATIO, Block, PointsToWood, grid_cells
+from src.model import CELL, RADIUS, RATIO, Block, Up, PointsToWood, grid_cells
 from src.neighbours import neighbours
 from src.stream import CAP, amp_for
 
@@ -57,12 +58,17 @@ def search_times(batches, device):
         print(line, flush=True)
 
 
-def step_times(batches, device, compiled):
-    model = PointsToWood().to(device)
+def step_times(batches, device, compiled, checkpointing=True):
+    model = PointsToWood(checkpointing=checkpointing).to(device)
     if compiled:
         for module in model.modules():
-            if isinstance(module, Block):
+            if isinstance(module, (Block, Up)):
                 module.compile(dynamic=True)
+            elif isinstance(module, LineConv):
+                module.local.compile(dynamic=True)
+                module.flash.compile(dynamic=True)
+        for attr in ('fine', 'head', 'refine'):
+            getattr(model, attr).compile(dynamic=True)
     on, dtype = amp_for(device)
 
     def train(b):
@@ -76,11 +82,14 @@ def step_times(batches, device, compiled):
         with torch.autocast(device.type, dtype=dtype, enabled=on):
             model(b)
 
+    if device.type == 'cuda':
+        torch.cuda.reset_peak_memory_stats()
     model.train()
     training = clock(train, batches, device)
     peak = torch.cuda.max_memory_allocated() / 2 ** 30 if device.type == 'cuda' else float('nan')
     model.eval()
-    print(f"  {'compiled' if compiled else 'plain':9s} training {training:7.1f} ms | "
+    tag = f"{'compiled' if compiled else 'plain'} {'ckpt' if checkpointing else 'nockpt'}"
+    print(f"  {tag:16s} training {training:7.1f} ms | "
           f"prediction {clock(predict, batches, device):7.1f} ms | peak memory {peak:.1f} GB", flush=True)
 
 
@@ -96,8 +105,9 @@ def main():
     print('Neighbour search per batch')
     search_times(batches, device)
     print('One batch')
-    step_times(batches, device, compiled=False)
-    step_times(batches, device, compiled=True)
+    step_times(batches, device, compiled=False, checkpointing=True)
+    step_times(batches, device, compiled=True, checkpointing=True)
+    step_times(batches, device, compiled=True, checkpointing=False)
 
 
 if __name__ == '__main__':
