@@ -270,6 +270,7 @@ class FakeCubes:
         self.site = np.asarray(site, np.int32)
         self.share = np.zeros(len(self.home)) if share is None else np.asarray(share, float)
         self.capacity = 10 ** 6
+        self.plots = SimpleNamespace(site_names=[f'site{s}' for s in range(int(self.site.max()) + 1)])
         self.tensors = tensors
 
     def __len__(self):
@@ -475,7 +476,7 @@ def test_eval_plots_are_predicted_at_the_last_epoch(tmp_path):
     root = _make_root(tmp_path / 'h', eval_too=True)
     t = Trainer(_config(root, 'evalrun', epochs=1), StandIn())
     t.fit()
-    out = os.path.join(root, 'results', 'evalrun', 'val_tree-ptw.ply')
+    out = os.path.join(root, 'results', 'evalrun', 'eval', 'val_tree-ptw.ply')
     assert os.path.getsize(out) > 0
     ckpt = torch.load(os.path.join(root, 'model', 'evalrun.pth'), weights_only=False)
     assert set(ckpt) == {'model', 'width'}
@@ -492,5 +493,5 @@ def test_real_network_trains_saves_and_predicts(tmp_path):
     assert trainer.skipped == 0 and moved == len(before), f'only {moved} of {len(before)} weight sets learn'
     model = load_model(os.path.join(root, 'model', 'real.pth'), torch.device('cpu'))
     assert not model.training
-    table = load_file(os.path.join(root, 'results', 'real', 'val_tree-ptw.ply'))
+    table = load_file(os.path.join(root, 'results', 'real', 'eval', 'val_tree-ptw.ply'))
     assert len(table) == len(load_file(BOX_VAL)) and table['pwood'].between(0, 1).all()

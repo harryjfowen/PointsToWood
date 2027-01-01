@@ -1,4 +1,5 @@
-"""Training-only augmentation of one cube, and the cube mix. Reflectance augmentation never reads labels."""
+"""Training-only augmentation of one cube, the cube mix, and made-up reflectance for synthetic trees.
+The augmentation of reflectance never reads labels; only paint does."""
 import math
 
 import torch
@@ -47,6 +48,42 @@ def _reflectance(refl, pos):
     if torch.rand(()).item() < 0.3:  # speckle
         refl = refl + torch.randn_like(refl) * torch.empty(()).uniform_(0, 0.15).item()
     return refl.clamp(-1, 1)
+
+
+def _uniform(low, high):
+    return torch.empty(()).uniform_(low, high).item()
+
+
+def _texture(pos, length):
+    """A smooth random field of mean 0 and variance 1 over the points, alike within about `length` metres."""
+    waves = torch.randn(3, 64, device=pos.device) / length
+    phase = torch.rand(64, device=pos.device) * 2 * math.pi
+    return torch.cos(pos @ waves + phase).sum(1) / math.sqrt(32)
+
+
+def paint(pos, label):
+    """Reflectance for a cube of synthetic trees, which come without any, on the scale the network reads
+    (rank within the plot, -1 to 1). Wood and leaf are two overlapping bell curves. All ranges are drawn
+    anew per cube, and follow eleven real plots from Germany, Poland, Spain and Finland: how far wood lies
+    above leaf, how wide each is, how much of the spread is noise from one return to the next, how far the
+    rest reaches, and how much wood fades where leaves surround it."""
+    wood = label > 0.5
+    voxel = torch.unique(torch.floor(pos / 0.06).long(), dim=0, return_inverse=True)[1]
+    n = int(voxel.max()) + 1
+    leaves = (torch.bincount(voxel[~wood], minlength=n) / torch.bincount(voxel, minlength=n))[voxel]
+    gap = _uniform(0.1, 1.8)
+    width = {True: _uniform(1.0, 1.4), False: _uniform(0.8, 0.95)}
+    noise = {True: _uniform(0.35, 0.7), False: _uniform(0.5, 0.8)}   # share of the variance
+    value = torch.empty_like(pos[:, 0])
+    for kind, mine in ((True, wood), (False, ~wood)):
+        smooth = _texture(pos[mine], _uniform(0.03, 0.10))
+        value[mine] = width[kind] * (math.sqrt(noise[kind]) * torch.randn_like(smooth)
+                                     + math.sqrt(1 - noise[kind]) * smooth)
+    value = value + wood * gap * (1 - _uniform(0, 0.8) * leaves)
+    share = _uniform(0.1, 0.4)   # wood in the plot this cube would come from
+    rank = (share * torch.special.ndtr((value - gap) / width[True])
+            + (1 - share) * torch.special.ndtr(value / width[False]))
+    return rank * 2 - 1
 
 
 def augment_cube(pos, refl, y, core):

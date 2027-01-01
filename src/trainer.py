@@ -11,7 +11,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from src.data import Plots, Cubes, Sampler, iter_batches, prefetch
+from src.data import SYNTHETIC, Plots, Cubes, Sampler, iter_batches, prefetch
 from src.loss import segmentation_loss
 from src.stream import predict_plot, amp_for, CORE, CAP
 
@@ -27,7 +27,7 @@ UNIFORM_FRACTION = 0.10    # first share of the epochs: cubes drawn uniformly
 VAL_CUBES = 200            # validation cubes per plot, the same ones every epoch
 MAX_BAD_RUN = 20           # consecutive skipped batches before the run stops
 LOG_EVERY = 25             # batches between progress lines
-OUTPUT_EVERY = 10          # epochs between predictions on data/eval
+OUTPUT_EVERY = 10          # epochs between written val and eval plots
 
 
 @dataclass
@@ -103,7 +103,7 @@ class Trainer:
         self.scaler = torch.amp.GradScaler('cuda') if self.amp_on and self.amp_dtype == torch.float16 else None
         self.train_plots = _plots(cfg.root, 'train')
         self.val_plots = _plots(cfg.root, 'val')
-        self.eval_paths = [path for path, _ in _plot_files(cfg.root, 'eval')]
+        self.shown = {split: [path for path, _ in _plot_files(cfg.root, split)] for split in ('val', 'eval')}
         self.plot_of_home = torch.as_tensor(self.val_plots.home_plot, device=self.device)
         self.capacity = min(CAP, cfg.points)
         self.val_cubes = Cubes(self.val_plots, np.zeros((len(self.val_plots), 3), np.int64),
@@ -279,7 +279,8 @@ class Trainer:
             mine = cubes.site == s
             n_plots = sum(p.site == s for p in plots.plots)
             bright = np.mean(cubes.bright[mine]) if mine.any() else 0.0
-            print(f"  {name:<28}{n_plots:6d}{int(mine.sum()):9d}{100 * bright:15.0f} %", flush=True)
+            bright = 'made up' if name == SYNTHETIC else f'{100 * bright:.0f} %'
+            print(f"  {name:<28}{n_plots:6d}{int(mine.sum()):9d}{bright:>17}", flush=True)
 
     def _report(self, stats, val, seconds):
         lr = self.current_lr
@@ -309,10 +310,13 @@ class Trainer:
                        'lr': lr}, step=self.epoch + 1)
 
     def _write_outputs(self):
-        os.makedirs(self.out_dir, exist_ok=True)
-        for path in self.eval_paths:
-            name = os.path.splitext(os.path.basename(path))[0]
-            predict_plot(path, os.path.join(self.out_dir, name + '-ptw.ply'), self.average, self.device)
+        """Classified copies of the val and eval plots, for looking at."""
+        for split, paths in self.shown.items():
+            folder = os.path.join(self.out_dir, split)
+            os.makedirs(folder, exist_ok=True)
+            for path in paths:
+                name = os.path.splitext(os.path.basename(path))[0]
+                predict_plot(path, os.path.join(folder, name + '-ptw.ply'), self.average, self.device)
 
     # ------------------------------------------------------------------ state
 

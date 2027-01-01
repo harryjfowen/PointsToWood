@@ -9,8 +9,9 @@ import numpy as np
 import torch
 
 from src.stream import read_plot, cut_cubes, CORE, SPACING
-from src.augment import augment_cube, mix_cubes, MIX_PROB
+from src.augment import augment_cube, mix_cubes, paint, MIX_PROB
 
+SYNTHETIC = 'boreal3d'          # the site whose plots get made-up reflectance in training
 MEMORY = 0.9                    # running mean of a home cell's loss
 WEIGHT_MIN, WEIGHT_MAX = 1 / 3, 3.0
 DONE = object()
@@ -192,6 +193,8 @@ def iter_batches(cubes, order, budget, train, pin=False):
                                   cubes.capacity)
                 if mixed is not None:
                     pos, refl, y, core = mixed
+            if cubes.plots.site_names[cubes.site[i]] == SYNTHETIC:
+                refl = paint(pos, y)
             pos, refl, y, core = augment_cube(pos, refl, y, core)
         if cur and n + len(pos) > budget:
             batch = _pack(cur)
