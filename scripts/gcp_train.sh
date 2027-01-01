@@ -15,19 +15,20 @@
 #   scripts/gcp_train.sh up         create + setup + start
 #
 # Common overrides:
-#   RUN=ptw3 ARGS="--epochs 100" MAX=24h AUTO_DELETE=1 scripts/gcp_train.sh up
-#   RUN=ptw3 ARGS="--resume" scripts/gcp_train.sh start
+#   RUN=ptw3 ARGS="--epochs 100" MAX=30h SPOT=1 AUTO_DELETE=1 scripts/gcp_train.sh up
+#   RUN=ptw3 ARGS="--resume" scripts/gcp_train.sh up   # resume on a fresh Spot VM after preemption
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 PROJECT=${PROJECT:-isle-of-man-514212}
 VM=${VM:-ptw3-train}
-TYPE=${TYPE:-g2-standard-16}
+TYPE=${TYPE:-g2-standard-12}
+SPOT=${SPOT:-1}
 DISK_GB=${DISK_GB:-200}
-MAX=${MAX:-24h}
+MAX=${MAX:-30h}
 IMAGE_FAMILY=${IMAGE_FAMILY:-pytorch-2-9-cu129-ubuntu-2404-nvidia-580}
 IMAGE_PROJECT=${IMAGE_PROJECT:-deeplearning-platform-release}
-ZONES=${ZONES:-"europe-west2-b europe-west2-a europe-west4-a europe-west4-b europe-west4-c europe-west1-b europe-west1-c europe-west3-b europe-west6-b"}
+ZONES=${ZONES:-"europe-west2-a europe-west2-b europe-west4-a europe-west4-b europe-west4-c europe-west1-b europe-west1-c europe-west3-b europe-west6-b"}
 
 REPO=${REPO:-https://github.com/harryjfowen/PointsToWood.git}
 BRANCH=${BRANCH:-version3.0}
@@ -73,12 +74,15 @@ on_vm() {
 
 cmd_create() {
   local target_zones="${ZONE:-$ZONES}"
+  local prov_model="STANDARD"
+  [[ "$SPOT" == "1" ]] && prov_model="SPOT"
   for z in $target_zones; do
-    echo "Trying $TYPE in $z (max-run-duration=$MAX, action=DELETE)..."
+    echo "Trying $TYPE ($prov_model) in $z (max-run-duration=$MAX, action=DELETE)..."
     if gcloud compute instances create "$VM" \
       --project="$PROJECT" \
       --zone="$z" \
       --machine-type="$TYPE" \
+      --provisioning-model="$prov_model" \
       --image-family="$IMAGE_FAMILY" \
       --image-project="$IMAGE_PROJECT" \
       --boot-disk-size="${DISK_GB}GB" \
@@ -88,11 +92,11 @@ cmd_create() {
       --instance-termination-action=DELETE \
       --scopes=storage-rw,compute-rw \
       --quiet; then
-      echo "Created $VM in $z."
+      echo "Created $VM ($prov_model) in $z."
       return 0
     fi
   done
-  echo "No capacity for $TYPE in any configured zone: $target_zones" >&2
+  echo "No capacity for $TYPE ($prov_model) in any configured zone: $target_zones" >&2
   exit 1
 }
 
@@ -222,7 +226,10 @@ cleanup() {
 SYNC_PID=\$!
 trap cleanup EXIT
 
-PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True "\$HOME/ptw-env/bin/python" train.py --name "\$RUN" $ARGS
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True "\$HOME/ptw-env/bin/python" train.py --name "\$RUN" $ARGS &
+TRAIN_PID=\$!
+trap 'kill -TERM "\$TRAIN_PID" 2>/dev/null || true; wait "\$TRAIN_PID" 2>/dev/null || true; exit 143' TERM INT
+wait "\$TRAIN_PID"
 EOF
 )
   local runner_b64
