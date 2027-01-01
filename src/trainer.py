@@ -96,22 +96,22 @@ def _cos(start, end, t):
 
 
 def _plot_files(root, split):
-    """Sorted (path, site) of every .ply (or standalone .ptw.npz cache) under data/<split>, sub-folders
-    included (links to files followed). The site is the plot's sub-folder, or the plot's own name."""
+    """Sorted (path, site) of every .ply under data/<split> (or standalone .ptw.npz caches when the
+    split holds no .ply files, e.g. from a pre-thinned cloud cache). Sub-folders and links followed."""
     base = os.path.join(root, 'data', split)
-    found = []
+    plys, caches = [], []
     for folder, _, names in os.walk(base, followlinks=True):
         rel = os.path.relpath(folder, base)
-        name_set = set(names)
         for name in names:
             if name.endswith('.ply'):
                 stem = name[:-4]
-            elif name.endswith(CACHE_EXT) and (name[:-len(CACHE_EXT)] + '.ply') not in name_set:
+                site = stem if rel == '.' else rel.replace(os.sep, '/')
+                plys.append((os.path.join(folder, name), site))
+            elif name.endswith(CACHE_EXT):
                 stem = name[:-len(CACHE_EXT)]
-            else:
-                continue
-            site = stem if rel == '.' else rel.replace(os.sep, '/')
-            found.append((os.path.join(folder, name), site))
+                site = stem if rel == '.' else rel.replace(os.sep, '/')
+                caches.append((os.path.join(folder, name), site))
+    found = plys if plys else caches
     if split != 'eval' and not found:
         raise ValueError(f"no .ply plots in data/{split}")
     seen = {}
