@@ -14,6 +14,7 @@ from src.conv import LineConv
 from src.data import CACHE_EXT, SYNTHETIC, Plots, Cubes, Sampler, iter_batches, near_miss, prefetch, _plot_stem
 from src.loss import FEW_WOOD, segmentation_loss
 from src.model import Block, Up
+from src.neighbours import neighbours
 from src.stream import predict_plot, amp_for, CORE, CAP
 
 SEED = 141190
@@ -26,6 +27,7 @@ CLIP_NORM = 1.0
 AVERAGE_MAX = 0.999
 UNIFORM_FRACTION = 0.10    # first and last share of the epochs: cubes drawn uniformly within a site
 VAL_CUBES = 60             # validation cubes per plot, the same ones every epoch
+BOUNDARY = 0.05            # metres: opposite-class distance defining the 5 cm boundary IoU zone
 MAX_BAD_RUN = 20           # consecutive skipped batches before the run stops
 LOG_EVERY = 25             # batches between progress lines
 OUTPUT_EVERY = 25          # epochs between written val and eval plots (always written at last epoch)
@@ -163,6 +165,7 @@ class Trainer:
         self.table_shown = False
         self.current_lr = schedule(0.0, cfg.lr)[0]
         self.writer = None
+        self._val_boundary = []    # cached 5 cm boundary core masks per fixed val batch (computed once)
         if resume:
             if not os.path.exists(self.last_path):
                 raise FileNotFoundError(f"--resume: {self.last_path} does not exist")
@@ -311,18 +314,29 @@ class Trainer:
 
     @torch.no_grad()
     def validate(self):
-        """Per plot IoU, precision, recall, F1 and balanced accuracy on core points: with reflectance,
-        then with it set to 0. Each batch is packed and transferred once for both passes."""
+        """Per plot IoU, precision, recall, F1, balanced accuracy and 5 cm boundary wood IoU on core
+        points: with reflectance, then with it set to 0. Each batch is packed and transferred once."""
         self.average.eval()
         n = len(self.val_plots)
-        stats = {k: [torch.zeros(n, dtype=torch.float64, device=self.device) for _ in range(4)]
+        stats = {k: [torch.zeros(n, dtype=torch.float64, device=self.device) for _ in range(7)]
                  for k in ('refl', 'norefl')}
         on_gpu = self.device.type == 'cuda'
         order = np.arange(len(self.val_cubes))
         batches = iter_batches(self.val_cubes, order, self.cfg.points, train=False, pin=on_gpu)
-        for batch in (prefetch(batches) if on_gpu else batches):
+        for bi, batch in enumerate(prefetch(batches) if on_gpu else batches):
             batch = batch.to(self.device)
             truth, core = batch.y > 0.5, batch.core
+            if bi < len(self._val_boundary) and len(self._val_boundary[bi]) == len(truth):
+                bcore = self._val_boundary[bi].to(self.device, non_blocking=on_gpu)
+            else:
+                r, c, _, _ = neighbours(batch.pos, batch.batch, batch.pos, batch.batch, BOUNDARY)
+                bnd = torch.zeros(len(truth), dtype=torch.bool, device=self.device)
+                bnd.index_fill_(0, r[truth[r] != truth[c]], True)
+                bcore = core & bnd
+                if bi == len(self._val_boundary):
+                    self._val_boundary.append(bcore.cpu())
+                else:
+                    self._val_boundary[bi] = bcore.cpu()
             plot = self.plot_of_home[batch.home[batch.batch]]
             for key, zero_refl in (('refl', False), ('norefl', True)):
                 if zero_refl:
@@ -330,17 +344,21 @@ class Trainer:
                 with torch.autocast(device_type=self.device.type, dtype=self.amp_dtype, enabled=self.amp_on):
                     logits = self.average(batch)
                 pred = logits.float() > 0
-                tp, fp, fn, tn = stats[key]
+                tp, fp, fn, tn, btp, bfp, bfn = stats[key]
                 tp.index_add_(0, plot, (pred & truth & core).double())
                 fp.index_add_(0, plot, (pred & ~truth & core).double())
                 fn.index_add_(0, plot, (~pred & truth & core).double())
                 tn.index_add_(0, plot, (~pred & ~truth & core).double())
+                btp.index_add_(0, plot, (pred & truth & bcore).double())
+                bfp.index_add_(0, plot, (pred & ~truth & bcore).double())
+                bfn.index_add_(0, plot, (~pred & truth & bcore).double())
         result = {}
-        for key, (tp, fp, fn, tn) in stats.items():
+        for key, (tp, fp, fn, tn, btp, bfp, bfn) in stats.items():
             rec = tp / (tp + fn).clamp(min=1)
             tnr = tn / (tn + fp).clamp(min=1)
             result[key] = {
                 'iou': (tp / (tp + fp + fn).clamp(min=1)).cpu().numpy(),
+                'bnd_iou': (btp / (btp + bfp + bfn).clamp(min=1)).cpu().numpy(),
                 'prec': (tp / (tp + fp).clamp(min=1)).cpu().numpy(),
                 'rec': rec.cpu().numpy(),
                 'f1': (2 * tp / (2 * tp + fp + fn).clamp(min=1)).cpu().numpy(),
@@ -354,6 +372,8 @@ class Trainer:
         return {'plots': [p.name for p in self.val_plots.plots],
                 'iou_refl': mean(result['refl']['iou']),
                 'iou_norefl': mean(result['norefl']['iou']),
+                'bnd_iou_refl': mean(result['refl']['bnd_iou']),
+                'bnd_iou_norefl': mean(result['norefl']['bnd_iou']),
                 'f1_refl': mean(result['refl']['f1']),
                 'bal_acc_refl': mean(result['refl']['bal_acc']),
                 'f1_norefl': mean(result['norefl']['f1']),
@@ -377,13 +397,14 @@ class Trainer:
               f"bce {stats['bce']:.4f} overlap {stats['overlap']:.4f} contrast {stats['contrast']:.4f} "
               f"batches {stats['batches']} steps {self.steps} skipped {self.skipped} {seconds:.0f}s"
               + (f" WARNING: {self.skipped} batches skipped so far" if self.skipped else ""), flush=True)
-        print(f"  {'plot':<14}{'IoU':>7}{'prec':>7}{'rec':>7}   {'IoU no refl':>12}", flush=True)
+        print(f"  {'plot':<14}{'IoU':>7}{'bnd':>7}{'prec':>7}{'rec':>7}   {'IoU no refl':>12}", flush=True)
         r, n = val['refl'], val['norefl']
         for i, name in enumerate(val['plots']):
-            print(f"  {name:<14}{r['iou'][i]:7.3f}{r['prec'][i]:7.3f}{r['rec'][i]:7.3f}   {n['iou'][i]:12.3f}",
-                  flush=True)
-        print(f"  site mean: IoU {val['iou_refl']:.3f}  F1 {val['f1_refl']:.3f}  "
-              f"bal_acc {val['bal_acc_refl']:.3f}   IoU no refl {val['iou_norefl']:.3f}", flush=True)
+            print(f"  {name:<14}{r['iou'][i]:7.3f}{r['bnd_iou'][i]:7.3f}{r['prec'][i]:7.3f}{r['rec'][i]:7.3f}   "
+                  f"{n['iou'][i]:12.3f}", flush=True)
+        print(f"  site mean: IoU {val['iou_refl']:.3f}  bnd_IoU {val['bnd_iou_refl']:.3f}  "
+              f"F1 {val['f1_refl']:.3f}  bal_acc {val['bal_acc_refl']:.3f}   "
+              f"IoU no refl {val['iou_norefl']:.3f}", flush=True)
         os.makedirs(self.out_dir, exist_ok=True)
         path = os.path.join(self.out_dir, 'history.csv')
         new = not os.path.exists(path)
@@ -391,11 +412,11 @@ class Trainer:
             w = csv.writer(f)
             if new:
                 w.writerow(['epoch', 'lr', 'loss', 'bce', 'overlap', 'contrast', 'batches', 'skipped',
-                            'iou_refl', 'iou_norefl', 'seconds', 'f1_refl', 'bal_acc_refl'])
+                            'iou_refl', 'iou_norefl', 'seconds', 'f1_refl', 'bal_acc_refl', 'bnd_iou_refl'])
             w.writerow([self.epoch + 1, f"{lr:.6g}", f"{stats['total']:.5f}", f"{stats['bce']:.5f}",
                         f"{stats['overlap']:.5f}", f"{stats['contrast']:.5f}", stats['batches'], self.skipped,
                         f"{val['iou_refl']:.5f}", f"{val['iou_norefl']:.5f}", f"{seconds:.1f}",
-                        f"{val['f1_refl']:.5f}", f"{val['bal_acc_refl']:.5f}"])
+                        f"{val['f1_refl']:.5f}", f"{val['bal_acc_refl']:.5f}", f"{val['bnd_iou_refl']:.5f}"])
         if self.writer is None:
             try:
                 from torch.utils.tensorboard import SummaryWriter
@@ -406,6 +427,7 @@ class Trainer:
             step = self.epoch + 1
             self.writer.add_scalar('loss', stats['total'], step)
             self.writer.add_scalar('val/wood_iou', val['iou_refl'], step)
+            self.writer.add_scalar('val/boundary_iou', val['bnd_iou_refl'], step)
             self.writer.add_scalar('val/wood_f1', val['f1_refl'], step)
             self.writer.add_scalar('val/balanced_accuracy', val['bal_acc_refl'], step)
             self.writer.flush()

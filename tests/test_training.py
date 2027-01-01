@@ -504,23 +504,28 @@ def test_validation_metrics_and_tensorboard_logging(tmp_path):
     root = _make_root(tmp_path / 'metrics')
     t = Trainer(_config(root, 'metrics', epochs=1), StandIn())
     val = t.validate()
-    for key in ('f1_refl', 'bal_acc_refl', 'f1_norefl', 'bal_acc_norefl'):
+    for key in ('f1_refl', 'bal_acc_refl', 'f1_norefl', 'bal_acc_norefl', 'bnd_iou_refl', 'bnd_iou_norefl'):
         assert 0.0 <= val[key] <= 1.0
     for mode in ('refl', 'norefl'):
         r = val[mode]
-        assert len(r['f1']) == len(r['bal_acc']) == len(val['plots'])
+        assert len(r['f1']) == len(r['bal_acc']) == len(r['bnd_iou']) == len(val['plots'])
         denom = r['prec'] + r['rec']
         expected_f1 = np.where(denom > 0, 2 * r['prec'] * r['rec'] / np.where(denom > 0, denom, 1.0), 0.0)
         assert np.allclose(r['f1'], expected_f1, atol=1e-6)
         assert np.all((r['bal_acc'] >= 0.0) & (r['bal_acc'] <= 1.0))
+        assert np.all((r['bnd_iou'] >= 0.0) & (r['bnd_iou'] <= 1.0))
+    assert len(t._val_boundary) > 0 and any(int(m.sum()) > 0 for m in t._val_boundary)
+    cached_masks = list(t._val_boundary)
     assert val['f1_refl'] == pytest.approx(float(val['refl']['f1'].mean()))
     assert val['bal_acc_refl'] == pytest.approx(float(val['refl']['bal_acc'].mean()))
+    assert val['bnd_iou_refl'] == pytest.approx(float(val['refl']['bnd_iou'].mean()))
 
     t.fit(stop_epoch=1)
+    assert t._val_boundary == cached_masks   # 5 cm boundary masks cached once and reused
     assert t.writer is None
     rows = open(os.path.join(root, 'results', 'metrics', 'history.csv')).read().splitlines()
     header = rows[0].split(',')
-    assert 'f1_refl' in header and 'bal_acc_refl' in header
+    assert 'f1_refl' in header and 'bal_acc_refl' in header and 'bnd_iou_refl' in header
     try:
         import torch.utils.tensorboard  # noqa: F401
         has_tb = True
