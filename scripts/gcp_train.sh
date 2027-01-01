@@ -4,7 +4,8 @@
 #
 # Usage:
 #   scripts/gcp_train.sh create     Create an ephemeral L4 VM (auto-tries EU zones; auto-DELETEs at MAX)
-#   scripts/gcp_train.sh setup      Clone GitHub branch, install ptw-env (uv), pull & split library from GCS
+#   scripts/gcp_train.sh setup      Clone GitHub branch, install ptw-env (uv), pull fast split cache (or library) from GCS
+#   scripts/gcp_train.sh cache      Build pre-thinned split-cache.tar.zst on VM and upload to GCS for ~15s future boots
 #   scripts/gcp_train.sh speed      Run tests/speed.py benchmark on the VM GPU
 #   scripts/gcp_train.sh start      Start training detached with periodic GCS sync (+ optional self-delete)
 #   scripts/gcp_train.sh logs       Follow live training log on the VM
@@ -31,7 +32,9 @@ ZONES=${ZONES:-"europe-west2-b europe-west2-a europe-west4-a europe-west4-b euro
 REPO=${REPO:-https://github.com/harryjfowen/PointsToWood.git}
 BRANCH=${BRANCH:-version3.0}
 GCS_LIB=${GCS_LIB:-gs://coan-iom-processed/pointstowood-v3/library-zst}
+GCS_CACHE=${GCS_CACHE:-gs://coan-iom-processed/pointstowood-v3/split-cache.tar.zst}
 GCS_RUNS=${GCS_RUNS:-gs://coan-iom-processed/pointstowood-v3/runs}
+REBUILD_SPLIT=${REBUILD_SPLIT:-0}
 
 RUN=${RUN:-ptw3}
 ARGS=${ARGS:-}
@@ -136,14 +139,35 @@ fi
 
 cd "\$HOME/PointsToWood"
 if [[ ! -d data/train ]]; then
-  mkdir -p library
-  gcloud storage cp --no-clobber '$GCS_LIB/*.zst' library/ --quiet
-  ls library/*.zst | xargs -P \$(nproc) -I{} sh -c 'zstd -dq --rm "\$1"' _ {}
-  "\$HOME/ptw-env/bin/python" split_library.py library
+  if [[ '$REBUILD_SPLIT' != '1' ]] && gcloud storage ls '$GCS_CACHE' >/dev/null 2>&1; then
+    echo "Pulling fast pre-thinned split cache from $GCS_CACHE..."
+    gcloud storage cat '$GCS_CACHE' | zstd -dq | tar -xf -
+  else
+    mkdir -p library
+    gcloud storage cp --no-clobber '$GCS_LIB/*.zst' library/ --quiet
+    ls library/*.zst | xargs -P \$(nproc) -I{} sh -c 'zstd -dq --rm "\$1"' _ {}
+    "\$HOME/ptw-env/bin/python" split_library.py library
+  fi
 fi
 
 "\$HOME/ptw-env/bin/python" -c 'import torch, torch_scatter, warp; from torch.utils.tensorboard import SummaryWriter; assert torch.cuda.is_available(); print("OK:", torch.cuda.get_device_name(0), "torch", torch.__version__, "warp", warp.__version__)'
 df -h /
+EOF
+)
+  on_vm "$script"
+}
+
+cmd_cache() {
+  local script
+  script=$(cat <<EOF
+set -euo pipefail
+cd "\$HOME/PointsToWood"
+"\$HOME/ptw-env/bin/python" -c 'from src.trainer import _plots; _plots(".", "train"); _plots(".", "val")'
+find data/train data/val data/eval \( -path 'data/train/*' -name '*.ptw.npz' -o -path 'data/val/*' \( -name '*.ptw.npz' -o -name '*.ply' \) -o -path 'data/eval/*' -name '*.ply' \) | sort > /tmp/cache_files.txt
+echo "Packing \$(wc -l < /tmp/cache_files.txt) files to $GCS_CACHE..."
+tar -h -T /tmp/cache_files.txt -cf - | zstd -T0 -6 -q | gcloud storage cp - '$GCS_CACHE' --quiet
+rm -f /tmp/cache_files.txt
+gcloud storage du --summarize --readable-sizes '$GCS_CACHE' --quiet
 EOF
 )
   on_vm "$script"
@@ -257,6 +281,7 @@ cmd_delete() {
 case "${1:-}" in
   create) cmd_create ;;
   setup)  cmd_setup ;;
+  cache)  cmd_cache ;;
   speed)  cmd_speed ;;
   start)  cmd_start ;;
   logs)   cmd_logs ;;

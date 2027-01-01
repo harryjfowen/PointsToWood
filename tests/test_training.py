@@ -20,7 +20,7 @@ sys.path.insert(0, ROOT)
 from src import data as data_module
 from src import trainer as trainer_module
 from src.augment import augment_cube, mix_cubes
-from src.data import Plots, Cubes, Sampler, iter_batches, near_miss
+from src.data import CACHE_EXT, Plots, Cubes, Sampler, iter_batches, near_miss, _home_cells
 from src.io import load_file, save_file
 from src.model import PointsToWood, load_model
 from src.stream import cut_cubes, SPACING
@@ -613,3 +613,25 @@ def test_score_cubes_preserves_sparse_twigs_and_skips_polluted_draws(tmp_path):
     s = scores.cpu()
     assert s[2, 0] == 1 and s[2, 1] == 1 and s[2, 2] == 0   # home=-1 ignored
     assert s[0, 0] > s[0, 1] * 2.0, s[0]                    # missed-twig cube scores much higher than solved branch
+
+
+def test_fast_home_cells_and_ptw_cache_roundtrip(tmp_path):
+    rng = np.random.default_rng(11)
+    cell = rng.integers(-400, 600, size=(5000, 3), dtype=np.int32)
+    got_home, got_inv = _home_cells(cell)
+    ref_home, ref_inv = np.unique(cell // 100, axis=0, return_inverse=True)
+    assert np.array_equal(got_home, ref_home) and np.array_equal(got_inv, ref_inv.reshape(-1))
+
+    root = _make_root(tmp_path / 'cache')
+    p1 = _plots(root, 'train')
+    assert not p1.plots[0].from_cache
+    ply = os.path.join(root, 'data', 'train', 'train_tree.ply')
+    cache = os.path.splitext(ply)[0] + CACHE_EXT
+    assert os.path.isfile(cache)
+    p2 = _plots(root, 'train')
+    assert p2.plots[0].from_cache and np.array_equal(p1.plots[0].cell, p2.plots[0].cell)
+    assert np.array_equal(p1.plots[0].home_cells, p2.plots[0].home_cells)
+    # Standalone cache works even without the raw .ply (used on ephemeral GCP VMs)
+    os.remove(ply)
+    p3 = _plots(root, 'train')
+    assert p3.plots[0].from_cache and p3.plots[0].name == 'train_tree' and p3.n_home == p1.n_home

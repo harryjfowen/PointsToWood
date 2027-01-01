@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-from src.data import SYNTHETIC, Plots, Cubes, Sampler, iter_batches, near_miss, prefetch
+from src.data import CACHE_EXT, SYNTHETIC, Plots, Cubes, Sampler, iter_batches, near_miss, prefetch, _plot_stem
 from src.loss import FEW_WOOD, segmentation_loss
 from src.model import Block
 from src.stream import predict_plot, amp_for, CORE, CAP
@@ -79,22 +79,27 @@ def _cos(start, end, t):
 
 
 def _plot_files(root, split):
-    """Sorted (path, site) of every .ply under data/<split>, sub-folders included (links to files
-    followed). The site is the plot's sub-folder, or the plot's own name for a plot directly in the split."""
+    """Sorted (path, site) of every .ply (or standalone .ptw.npz cache) under data/<split>, sub-folders
+    included (links to files followed). The site is the plot's sub-folder, or the plot's own name."""
     base = os.path.join(root, 'data', split)
     found = []
     for folder, _, names in os.walk(base, followlinks=True):
         rel = os.path.relpath(folder, base)
+        name_set = set(names)
         for name in names:
             if name.endswith('.ply'):
-                stem = os.path.splitext(name)[0]
-                site = stem if rel == '.' else rel.replace(os.sep, '/')
-                found.append((os.path.join(folder, name), site))
+                stem = name[:-4]
+            elif name.endswith(CACHE_EXT) and (name[:-len(CACHE_EXT)] + '.ply') not in name_set:
+                stem = name[:-len(CACHE_EXT)]
+            else:
+                continue
+            site = stem if rel == '.' else rel.replace(os.sep, '/')
+            found.append((os.path.join(folder, name), site))
     if split != 'eval' and not found:
         raise ValueError(f"no .ply plots in data/{split}")
     seen = {}
     for path, _ in sorted(found):
-        stem = os.path.splitext(os.path.basename(path))[0]
+        stem = _plot_stem(path)
         if stem in seen:
             raise ValueError(f"two plots named {stem} in data/{split}: {seen[stem]} and {path}")
         seen[stem] = path
@@ -123,7 +128,8 @@ class Trainer:
         self.scaler = torch.amp.GradScaler('cuda') if self.amp_on and self.amp_dtype == torch.float16 else None
         self.train_plots = _plots(cfg.root, 'train')
         self.val_plots = _plots(cfg.root, 'val')
-        self.shown = {split: [path for path, _ in _plot_files(cfg.root, split)] for split in ('val', 'eval')}
+        self.shown = {split: [path for path, _ in _plot_files(cfg.root, split) if path.endswith('.ply')]
+                      for split in ('val', 'eval')}
         self.plot_of_home = torch.as_tensor(self.val_plots.home_plot, device=self.device)
         self.capacity = min(CAP, cfg.points)
         self.val_cubes = Cubes(self.val_plots, np.zeros((len(self.val_plots), 3), np.int64),

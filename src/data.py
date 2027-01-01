@@ -1,9 +1,11 @@
 """Training cubes: 2 m cubes cut from PLY plots at a new random offset every epoch, loss-weighted
 sampling of the cubes within each site, and batches filled up to a point budget."""
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import os
 import queue
 import threading
+import time
 
 import numpy as np
 import torch
@@ -11,6 +13,7 @@ import torch
 from src.stream import read_plot, cut_cubes, CORE, SPACING
 from src.augment import augment_cube, mix_cubes, paint, MIX_PROB
 
+CACHE_EXT = '.ptw.npz'
 SYNTHETIC = 'boreal3d'          # the site whose plots get made-up reflectance in training
 MEMORY = 0.7                    # running means of a home cell's scores
 IMPROVED = 0.95                 # a home cell improves when its error falls below this share of its lowest
@@ -19,22 +22,75 @@ WEIGHT_MIN, WEIGHT_MAX = 1 / 3, 3.0
 DONE = object()
 
 
+def _plot_stem(path):
+    name = os.path.basename(path)
+    return name[:-len(CACHE_EXT)] if name.endswith(CACHE_EXT) else os.path.splitext(name)[0]
+
+
+def _home_cells(cell):
+    """Unique 2 m home cells (lexicographic order) and inverse index per point via 1D int64 keys."""
+    if len(cell) == 0:
+        return np.zeros((0, 3), np.int32), np.zeros(0, np.int32)
+    hc = cell // CORE
+    lo = hc.min(axis=0)
+    d = (hc - lo).astype(np.int64)
+    if int(d.max()) < (1 << 20):
+        key = (d[:, 0] << 40) | (d[:, 1] << 20) | d[:, 2]
+        uniq, inv = np.unique(key, return_inverse=True)
+        home = np.column_stack([uniq >> 40, (uniq >> 20) & 0xFFFFF, uniq & 0xFFFFF]).astype(np.int32) + lo
+        return home, inv.astype(np.int32)
+    home, inv = np.unique(hc, axis=0, return_inverse=True)
+    return home.astype(np.int32), inv.reshape(-1).astype(np.int32)
+
+
 class Plot:
-    """One PLY plot in memory: thinned cells with xyz, reflectance and label, plus its 2 m home cells."""
+    """One plot in memory: thinned cells with xyz, reflectance and label, plus its 2 m home cells.
+    Loads directly from a .ptw.npz cache when present and fresh; writes one beside each .ply on miss."""
 
     def __init__(self, path, labelled, site):
-        p = read_plot(path, no_refl=False)
-        label = p['label']
-        if label is None:
-            if labelled:
-                raise ValueError(f"{path} has no label column; training and validation plots need labels")
-            label = np.zeros(len(p['cell']), np.float32)
-        self.name = os.path.splitext(os.path.basename(path))[0]
+        self.name = _plot_stem(path)
         self.site = site
-        self.cell, self.xyz, self.refl, self.label = p['cell'], p['xyz'], p['refl'], label
+        self.from_cache = False
+        cache = path if path.endswith(CACHE_EXT) else os.path.splitext(path)[0] + CACHE_EXT
+        use_cache = path.endswith(CACHE_EXT) or (
+            os.path.isfile(cache) and os.path.getmtime(cache) >= os.path.getmtime(os.path.realpath(path)))
+        if use_cache:
+            try:
+                with np.load(cache) as z:
+                    has_label = bool(z['has_label'])
+                    if labelled and not has_label:
+                        raise ValueError(f"{path} has no label column; training and validation plots need labels")
+                    self.cell, self.xyz, self.refl, self.label = z['cell'], z['xyz'], z['refl'], z['label']
+                    self.home_cells, self.home_inv = z['home_cells'], z['home_inv']
+                self.from_cache = True
+            except ValueError:
+                raise
+            except Exception:
+                if path.endswith(CACHE_EXT):
+                    raise
+                use_cache = False
+        if not use_cache:
+            p = read_plot(path, no_refl=False)
+            label = p['label']
+            has_label = label is not None
+            if not has_label:
+                if labelled:
+                    raise ValueError(f"{path} has no label column; training and validation plots need labels")
+                label = np.zeros(len(p['cell']), np.float32)
+            self.cell, self.xyz, self.refl, self.label = p['cell'], p['xyz'], p['refl'], label
+            self.home_cells, self.home_inv = _home_cells(self.cell)
+            tmp = f"{cache}.{os.getpid()}.{threading.get_ident()}.tmp.npz"
+            try:
+                np.savez(tmp, cell=self.cell, xyz=self.xyz, refl=self.refl, label=self.label,
+                         home_cells=self.home_cells, home_inv=self.home_inv, has_label=np.bool_(has_label))
+                os.replace(tmp, cache)
+            except OSError:
+                if os.path.exists(tmp):
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
         self.bright = bool(self.refl.size and self.refl.min() < self.refl.max())
-        self.home_cells, home_inv = np.unique(self.cell // CORE, axis=0, return_inverse=True)
-        self.home_inv = home_inv.reshape(-1).astype(np.int32)
         self.home_offset = 0  # set by Plots: first global id of this plot's home cells
 
 
@@ -43,10 +99,20 @@ class Plots:
     names the site of each plot; by default every plot is a site of its own."""
 
     def __init__(self, paths, labelled, sites=None):
-        sites = [os.path.splitext(os.path.basename(p))[0] for p in paths] if sites is None else list(sites)
+        t0 = time.time()
+        sites = [_plot_stem(p) for p in paths] if sites is None else list(sites)
         self.site_names = list(dict.fromkeys(sites))
         index = {name: i for i, name in enumerate(self.site_names)}
-        self.plots = [Plot(path, labelled, index[site]) for path, site in zip(paths, sites)]
+        args = [(path, labelled, index[site]) for path, site in zip(paths, sites)]
+        workers = min(len(args), 4)
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                self.plots = list(pool.map(lambda a: Plot(*a), args))
+        else:
+            self.plots = [Plot(*a) for a in args]
+        if len(self.plots) >= 4:
+            cached = sum(p.from_cache for p in self.plots)
+            print(f"loaded {len(self.plots)} plots in {time.time() - t0:.1f}s ({cached} cached)", flush=True)
         counts = [len(plot.home_cells) for plot in self.plots]
         starts = np.cumsum([0] + counts)
         for plot, start in zip(self.plots, starts):
