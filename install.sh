@@ -28,7 +28,7 @@ pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cu129
 pip install torch_scatter -f https://data.pyg.org/whl/torch-2.8.0+cu129.html
 
 # Neighbour search (warp), point clouds, numba for thinning, forest_pathlength.py
-pip install "warp-lang>=1.20" numpy pandas numba tqdm laspy lazrs-python plyfile \
+pip install "warp-lang>=1.20" numpy pandas numba tqdm "laspy[lazrs]" plyfile \
   networkx scikit-learn scipy scikit-fmm tensorboard
 
 # Optional: experiment logging for train.py --wandb

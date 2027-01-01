@@ -118,11 +118,12 @@ if ! command -v uv >/dev/null 2>&1 && [[ ! -x "\$HOME/.local/bin/uv" ]]; then
   curl -LsSf https://astral.sh/uv/install.sh | sh
 fi
 export PATH="\$HOME/.local/bin:\$PATH"
-if [[ ! -x "\$HOME/ptw-env/bin/python" ]]; then
-  uv venv --python 3.11 "\$HOME/ptw-env"
+if [[ ! -f "\$HOME/ptw-env/.ready" ]]; then
+  [[ -x "\$HOME/ptw-env/bin/python" ]] || uv venv --python 3.11 "\$HOME/ptw-env"
   uv pip install --python "\$HOME/ptw-env/bin/python" torch==2.8.0 --index-url https://download.pytorch.org/whl/cu129
   uv pip install --python "\$HOME/ptw-env/bin/python" torch_scatter --find-links https://data.pyg.org/whl/torch-2.8.0+cu129.html
-  uv pip install --python "\$HOME/ptw-env/bin/python" 'warp-lang>=1.20' numpy pandas numba tqdm laspy lazrs-python plyfile networkx scikit-learn scipy scikit-fmm tensorboard pytest
+  uv pip install --python "\$HOME/ptw-env/bin/python" 'warp-lang>=1.20' numpy pandas numba tqdm 'laspy[lazrs]' plyfile networkx scikit-learn scipy scikit-fmm tensorboard pytest
+  touch "\$HOME/ptw-env/.ready"
 fi
 
 if [[ ! -d "\$HOME/PointsToWood/.git" ]]; then
