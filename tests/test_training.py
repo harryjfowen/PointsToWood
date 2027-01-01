@@ -24,7 +24,7 @@ from src.data import Plots, Cubes, Sampler, iter_batches, near_miss
 from src.io import load_file, save_file
 from src.model import PointsToWood, load_model
 from src.stream import cut_cubes, SPACING
-from src.trainer import Config, Trainer, schedule, _plot_files, _plots
+from src.trainer import Config, Trainer, auto_batch, schedule, _plot_files, _plots
 
 WORK = tempfile.mkdtemp(prefix='p2w_training_')
 
@@ -101,7 +101,7 @@ class StandIn(nn.Module):
             else:
                 key = np.column_stack([batch, np.floor(pos / size).astype(np.int64)])
                 _, inv_np = np.unique(key, axis=0, return_inverse=True)
-                inv = torch.as_tensor(inv_np.reshape(-1), dtype=torch.long)
+                inv = torch.as_tensor(inv_np.reshape(-1), dtype=torch.long, device=h.device)
                 n_cell = int(inv.max()) + 1
                 feats = torch_scatter.scatter_mean(h, inv, dim=0, dim_size=n_cell)
                 wood = torch_scatter.scatter_mean(b.y, inv, dim=0, dim_size=n_cell)
@@ -112,7 +112,7 @@ class StandIn(nn.Module):
             node_batch = batch if inv is None else np.zeros(len(feats), np.int64)
             if inv is not None:
                 first = np.zeros(len(feats), np.int64)
-                np.maximum.at(first, inv.numpy(), batch)  # cube of each cell
+                np.maximum.at(first, inv_np.reshape(-1), batch)  # cube of each cell
                 node_batch = first
             pts = np.asarray(cen, np.float64).copy()
             pts[:, 0] += node_batch * 1000.0  # cubes never neighbour each other
@@ -125,7 +125,7 @@ class StandIn(nn.Module):
             centre = np.repeat(np.arange(len(pts)), idx.shape[1])
             nbr = idx.reshape(-1)
             ok = (nbr < len(pts)) & (nbr != centre)
-            edges = torch.as_tensor(np.stack([nbr[ok], centre[ok]]), dtype=torch.long)  # (neighbour, centre)
+            edges = torch.as_tensor(np.stack([nbr[ok], centre[ok]]), dtype=torch.long, device=h.device)  # (neighbour, centre)
             z = torch.nn.functional.normalize(self.proj(feats), dim=1)
             levels.append((z, edges, wood))
         return levels
@@ -486,6 +486,37 @@ def test_validation_without_reflectance_uses_zero(tmp_path):
     assert len(val['refl']['iou']) == len(val['plots']) == 1
 
 
+def test_validation_metrics_and_tensorboard_logging(tmp_path):
+    root = _make_root(tmp_path / 'metrics')
+    t = Trainer(_config(root, 'metrics', epochs=1), StandIn())
+    val = t.validate()
+    for key in ('f1_refl', 'bal_acc_refl', 'f1_norefl', 'bal_acc_norefl'):
+        assert 0.0 <= val[key] <= 1.0
+    for mode in ('refl', 'norefl'):
+        r = val[mode]
+        assert len(r['f1']) == len(r['bal_acc']) == len(val['plots'])
+        denom = r['prec'] + r['rec']
+        expected_f1 = np.where(denom > 0, 2 * r['prec'] * r['rec'] / np.where(denom > 0, denom, 1.0), 0.0)
+        assert np.allclose(r['f1'], expected_f1, atol=1e-6)
+        assert np.all((r['bal_acc'] >= 0.0) & (r['bal_acc'] <= 1.0))
+    assert val['f1_refl'] == pytest.approx(float(val['refl']['f1'].mean()))
+    assert val['bal_acc_refl'] == pytest.approx(float(val['refl']['bal_acc'].mean()))
+
+    t.fit(stop_epoch=1)
+    assert t.writer is None
+    rows = open(os.path.join(root, 'results', 'metrics', 'history.csv')).read().splitlines()
+    header = rows[0].split(',')
+    assert 'f1_refl' in header and 'bal_acc_refl' in header
+    try:
+        from torch.utils.tensorboard import SummaryWriter  # noqa: F401
+        has_tb = True
+    except ImportError:
+        has_tb = False
+    if has_tb:
+        events = glob.glob(os.path.join(root, 'results', 'metrics', 'tb', 'events.out.tfevents.*'))
+        assert len(events) >= 1 and os.path.getsize(events[0]) > 0
+
+
 def test_resume_gives_the_same_state_as_a_straight_run(tmp_path):
     root = _make_root(tmp_path / 'g')
     straight = Trainer(_config(root, 'straight', epochs=2), _seeded_standin())
@@ -530,3 +561,41 @@ def test_real_network_trains_saves_and_predicts(tmp_path):
     assert not model.training
     table = load_file(os.path.join(root, 'results', 'real', 'eval', 'val_tree-ptw.ply'))
     assert len(table) == len(load_file(BOX_VAL)) and table['pwood'].between(0, 1).all()
+
+
+def test_auto_batch_sizes_to_vram_and_keeps_step_budget():
+    assert auto_batch('cpu') == (32768, 8)
+    assert auto_batch('cuda', vram_gb=8.0) == (32768, 8)
+    assert auto_batch('cuda', vram_gb=16.0) == (65536, 4)
+    assert auto_batch('cuda', vram_gb=22.0) == (98304, 3)
+    assert auto_batch('cuda', vram_gb=80.0) == (262144, 1)
+
+
+def test_score_cubes_preserves_sparse_twigs_and_skips_polluted_draws(tmp_path):
+    """A crown cube with 98% easy leaves and 2% missed twigs must score higher than an already-right branch
+    cube, and cubes with home == -1 (polluted augmentations/mix_cubes) must not touch sampler scores."""
+    root = _make_root(tmp_path / 'twig')
+    t = Trainer(_config(root, 'twig', epochs=1), StandIn())
+    # Cube 0 (home=0): 19600 easy leaves (p_wood=0.02) + 400 missed twigs (p_wood=0.40)
+    # Cube 1 (home=1): 1500 right wood (p_wood=0.90) + 1500 right leaf (p_wood=0.10)
+    # Cube 2 (home=-1): polluted cube that must be ignored
+    logit = lambda p: math.log(p / (1.0 - p))
+    l0 = torch.cat([torch.full((19600,), logit(0.02)), torch.full((400,), logit(0.40))])
+    y0 = torch.cat([torch.zeros(19600), torch.ones(400)])
+    l1 = torch.cat([torch.full((1500,), logit(0.90)), torch.full((1500,), logit(0.10))])
+    y1 = torch.cat([torch.ones(1500), torch.zeros(1500)])
+    l2 = torch.zeros(200)
+    y2 = torch.ones(200)
+    batch = SimpleNamespace(
+        y=torch.cat([y0, y1, y2]).to(t.device),
+        core=torch.ones(len(y0) + len(y1) + len(y2), dtype=torch.bool, device=t.device),
+        batch=torch.cat([torch.zeros(len(y0), dtype=torch.long),
+                         torch.ones(len(y1), dtype=torch.long),
+                         torch.full((len(y2),), 2, dtype=torch.long)]).to(t.device),
+        home=torch.tensor([0, 1, -1], dtype=torch.long, device=t.device),
+    )
+    scores = torch.zeros(3, 3, dtype=torch.float64, device=t.device)
+    t._score_cubes(torch.cat([l0, l1, l2]).to(t.device), batch, scores)
+    s = scores.cpu()
+    assert s[2, 0] == 1 and s[2, 1] == 1 and s[2, 2] == 0   # home=-1 ignored
+    assert s[0, 0] > s[0, 1] * 2.0, s[0]                    # missed-twig cube scores much higher than solved branch

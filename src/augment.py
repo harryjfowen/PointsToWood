@@ -26,13 +26,15 @@ def _is_constant(refl):
     return bool(refl.numel() == 0 or (refl.max() - refl.min()) < 1e-8)
 
 
-def _reflectance(refl, pos):
+def _reflectance(refl, pos, return_clean=False):
     """Constant (20%), flipped (10%), squeezed contrast (10%) or untouched (60%); then the varying parts."""
     if _is_constant(refl):
-        return refl
+        return (refl, True) if return_clean else refl
     u = torch.rand(()).item()
+    clean = u >= 0.30
     if u < 0.20:
-        return torch.full_like(refl, float(torch.rand(()) * 2 - 1))
+        out = torch.full_like(refl, float(torch.rand(()) * 2 - 1))
+        return (out, False) if return_clean else out
     if u < 0.30:
         refl = -refl
     elif u < 0.40:
@@ -47,7 +49,8 @@ def _reflectance(refl, pos):
         refl = refl + torch.empty(()).uniform_(-0.3, 0.3).item() * ramp
     if torch.rand(()).item() < 0.3:  # speckle
         refl = refl + torch.randn_like(refl) * torch.empty(()).uniform_(0, 0.15).item()
-    return refl.clamp(-1, 1)
+    out = refl.clamp(-1, 1)
+    return (out, clean) if return_clean else out
 
 
 def _uniform(low, high):
@@ -86,8 +89,9 @@ def paint(pos, label):
     return rank * 2 - 1
 
 
-def augment_cube(pos, refl, y, core):
-    """Turn, scale, jitter, sparse wood and reflectance for one cube. Returns new tensors."""
+def augment_cube_with_flag(pos, refl, y, core):
+    """Turn, scale, jitter, sparse wood and reflectance for one cube. Also returns `clean` (False if
+    sparse wood drop or constant/flipped reflectance degraded this view for sampler memory)."""
     pos = pos @ _rotation(pos.device).T
     if torch.rand(()).item() < 0.3:
         pos = pos * torch.empty(()).uniform_(0.9, 1.1).item()
@@ -95,6 +99,7 @@ def augment_cube(pos, refl, y, core):
         pos = pos + torch.randn_like(pos) * torch.empty(()).uniform_(0.001, 0.006).item()
     wood = y > 0.5
     n_wood = int(wood.sum())
+    dropped = False
     if 0 < n_wood < len(y) and torch.rand(()).item() < 0.2:
         drop = torch.empty(()).uniform_(0.40, 0.75).item()
         wood_idx = torch.nonzero(wood)[:, 0]
@@ -102,7 +107,14 @@ def augment_cube(pos, refl, y, core):
         keep = torch.ones(len(y), dtype=torch.bool)
         keep[gone] = False
         pos, refl, y, core = pos[keep], refl[keep], y[keep], core[keep]
-    return pos, _reflectance(refl, pos), y, core
+        dropped = True
+    refl, clean_refl = _reflectance(refl, pos, return_clean=True)
+    return pos, refl, y, core, (clean_refl and not dropped)
+
+
+def augment_cube(pos, refl, y, core):
+    """Turn, scale, jitter, sparse wood and reflectance for one cube. Returns new tensors."""
+    return augment_cube_with_flag(pos, refl, y, core)[:4]
 
 
 def mix_cubes(leaf, wood, limit):

@@ -12,6 +12,7 @@ import torch
 
 from src.data import SYNTHETIC, Plots, Cubes, Sampler, iter_batches, near_miss, prefetch
 from src.loss import segmentation_loss
+from src.model import Block
 from src.stream import predict_plot, amp_for, CORE, CAP
 
 SEED = 141190
@@ -27,6 +28,12 @@ VAL_CUBES = 60             # validation cubes per plot, the same ones every epoc
 MAX_BAD_RUN = 20           # consecutive skipped batches before the run stops
 LOG_EVERY = 25             # batches between progress lines
 OUTPUT_EVERY = 10          # epochs between written val and eval plots
+WOOD_FLOOR = 32.0          # soft wood-union floor in _score_cubes (~64 cm of twig)
+FN_FLOOR = 0.25            # keeps cold true wood (p_wood ~ 0.01) near uniform weight instead of 1/3
+TARGET_STEP_POINTS = CAP * 8
+BATCH_UNIT = 16384         # granularity when sizing batch points to GPU VRAM
+GB_PER_UNIT = 2.3          # measured ~4.9 GB for 32,768 pts (~0.5 GB fixed + ~2.2 GB per 16k pts)
+VRAM_FRACTION = 0.68       # target ~68% of VRAM to leave safe headroom for dense cubes and compile
 
 
 @dataclass
@@ -40,6 +47,22 @@ class Config:
     lr: float
     width: int
     wandb: bool
+    compile: bool = False
+
+
+def auto_batch(device, vram_gb=None):
+    """Pick (points, accumulate) to fill ~68% of GPU VRAM while keeping effective step size near
+    TARGET_STEP_POINTS. Individual cubes remain capped at CAP (32,768); larger `points` packs more cubes."""
+    dev = torch.device(device)
+    if vram_gb is None:
+        if dev.type != 'cuda':
+            return CAP, TARGET_STEP_POINTS // CAP
+        vram_gb = torch.cuda.get_device_properties(dev).total_memory / 2 ** 30
+    usable_gb = max(0.0, VRAM_FRACTION * vram_gb - 0.5)
+    units = max(1, int(usable_gb // GB_PER_UNIT))
+    points = min(TARGET_STEP_POINTS, units * BATCH_UNIT)
+    accumulate = max(1, round(TARGET_STEP_POINTS / points))
+    return points, accumulate
 
 
 def schedule(progress, lr):
@@ -118,10 +141,16 @@ class Trainer:
         self.sampler = Sampler(self.train_plots, self.draws)
         self.table_shown = False
         self.current_lr = schedule(0.0, cfg.lr)[0]
+        self.writer = None
         if resume:
             if not os.path.exists(self.last_path):
                 raise FileNotFoundError(f"--resume: {self.last_path} does not exist")
             self._load(self.last_path)
+        if cfg.compile and self.device.type == 'cuda':
+            for net in (self.model, self.average):
+                for module in net.modules():
+                    if isinstance(module, Block):
+                        module.compile(dynamic=True)
         if cfg.wandb:
             import wandb
             wandb.init(project='pointstowood', name=cfg.name, config=vars(cfg))
@@ -139,18 +168,23 @@ class Trainer:
     def fit(self, stop_epoch=None):
         """Train until `stop_epoch` epochs are done (default cfg.epochs). Saves after every epoch."""
         stop = self.cfg.epochs if stop_epoch is None else stop_epoch
-        while self.epoch < stop:
-            t0 = time.time()
-            stats = self._train_epoch()
-            val = self.validate()
-            self._report(stats, val, time.time() - t0)
-            self.epoch += 1
-            if val['iou_refl'] > self.best:
-                self.best = val['iou_refl']
-                _atomic_save({'model': self.average.state_dict(), 'width': self.cfg.width}, self.model_path)
-            _atomic_save(self._state(), self.last_path)
-            if self.epoch % OUTPUT_EVERY == 0 or self.epoch == self.cfg.epochs:
-                self._write_outputs()
+        try:
+            while self.epoch < stop:
+                t0 = time.time()
+                stats = self._train_epoch()
+                val = self.validate()
+                self._report(stats, val, time.time() - t0)
+                self.epoch += 1
+                if val['iou_refl'] > self.best:
+                    self.best = val['iou_refl']
+                    _atomic_save({'model': self.average.state_dict(), 'width': self.cfg.width}, self.model_path)
+                _atomic_save(self._state(), self.last_path)
+                if self.epoch % OUTPUT_EVERY == 0 or self.epoch == self.cfg.epochs:
+                    self._write_outputs()
+        finally:
+            if self.writer is not None:
+                self.writer.close()
+                self.writer = None
 
     def _train_epoch(self):
         torch.manual_seed(SEED + self.epoch)  # augmentation and dropout repeat on a resumed run
@@ -174,7 +208,8 @@ class Trainer:
             used += len(batch.home)
             with torch.autocast(device_type=self.device.type, dtype=self.amp_dtype, enabled=self.amp_on):
                 logits = self.model(batch)
-            total, parts = segmentation_loss(logits, batch.y, batch.core, self.model.contrast)
+            total, parts = segmentation_loss(logits, batch.y, batch.core, self.model.contrast,
+                                             batch=batch.batch, n_cubes=len(batch.home))
             self._score_cubes(logits.detach(), batch, scores)
             (self.scaler.scale(total) if self.scaler else total).backward()
             for k, v in parts.items():
@@ -196,14 +231,21 @@ class Trainer:
         return {k: (v / max(n_batches, 1)).item() for k, v in totals.items()} | {'batches': n_batches}
 
     def _score_cubes(self, logits, batch, scores):
-        """Adds to each home cell's sums: mean near-miss score of a cube's core points, mean error, and 1."""
-        chance = torch.sigmoid(torch.where(batch.y > 0.5, logits.float(), -logits.float()))
-        per_cube = torch.zeros(3, len(batch.home), device=logits.device)
-        per_cube.index_add_(1, batch.batch, torch.stack([near_miss(chance), 1 - chance, torch.ones_like(chance)])
-                            * batch.core)
-        has = per_cube[2] > 0
-        per_cube = per_cube / per_cube[2].clamp(min=1) * has
-        scores.index_add_(1, batch.home, per_cube.double())
+        """Adds to each home cell's sums: soft wood-union near-miss score, wood-union error, and 1.
+        Skips cubes whose home < 0 (polluted by mix_cubes or destructive reflectance/wood-drop aug)."""
+        p_wood = torch.sigmoid(logits.float())
+        wood = batch.y > 0.5
+        chance = torch.where(wood, p_wood, 1.0 - p_wood)
+        nm = near_miss(chance)
+        nm = torch.where(wood, torch.maximum(nm, FN_FLOOR * (1.0 - chance)), nm)
+        union = torch.where(wood, 1.0, p_wood) * batch.core
+        per_cube = torch.zeros(4, len(batch.home), device=logits.device)
+        per_cube.index_add_(1, batch.batch,
+                            torch.stack([union * nm, union * (1.0 - chance), union, batch.core.float()]))
+        valid = (per_cube[3] > 0) & (batch.home >= 0)
+        denom = per_cube[2] + WOOD_FLOOR
+        out = torch.stack([per_cube[0] / denom, per_cube[1] / denom, torch.ones_like(denom)]) * valid
+        scores.index_add_(1, batch.home.clamp(min=0), out.double())
 
     def _step(self, group, losses, progress):
         """One optimiser step over `group` accumulated batches, at the learning rate of `progress`.
@@ -244,13 +286,14 @@ class Trainer:
 
     @torch.no_grad()
     def validate(self):
-        """Per plot IoU, precision and recall of wood on core points: with reflectance, then with it set to 0."""
+        """Per plot IoU, precision, recall, F1 and balanced accuracy on core points: with reflectance,
+        then with it set to 0."""
         self.average.eval()
         result = {}
         for with_refl in (True, False):
             n = len(self.val_plots)
             tp = torch.zeros(n, dtype=torch.float64, device=self.device)
-            fp, fn = torch.zeros_like(tp), torch.zeros_like(tp)
+            fp, fn, tn = torch.zeros_like(tp), torch.zeros_like(tp), torch.zeros_like(tp)
             order = np.arange(len(self.val_cubes))
             for batch in iter_batches(self.val_cubes, order, self.cfg.points, train=False):
                 batch = batch.to(self.device)
@@ -263,18 +306,29 @@ class Trainer:
                 tp.index_add_(0, plot, (pred & truth & core).double())
                 fp.index_add_(0, plot, (pred & ~truth & core).double())
                 fn.index_add_(0, plot, (~pred & truth & core).double())
+                tn.index_add_(0, plot, (~pred & ~truth & core).double())
+            rec = tp / (tp + fn).clamp(min=1)
+            tnr = tn / (tn + fp).clamp(min=1)
             result['refl' if with_refl else 'norefl'] = {
                 'iou': (tp / (tp + fp + fn).clamp(min=1)).cpu().numpy(),
                 'prec': (tp / (tp + fp).clamp(min=1)).cpu().numpy(),
-                'rec': (tp / (tp + fn).clamp(min=1)).cpu().numpy()}
+                'rec': rec.cpu().numpy(),
+                'f1': (2 * tp / (2 * tp + fp + fn).clamp(min=1)).cpu().numpy(),
+                'bal_acc': (0.5 * (rec + tnr)).cpu().numpy()}
         site = np.array([p.site for p in self.val_plots.plots])
 
-        def mean(iou):
+        def mean(vals):
             """Mean over the sites of each site's mean: every site has the same say, as in training."""
-            return float((np.bincount(site, weights=iou) / np.bincount(site)).mean())
+            return float((np.bincount(site, weights=vals) / np.bincount(site)).mean())
 
-        return {'plots': [p.name for p in self.val_plots.plots], 'iou_refl': mean(result['refl']['iou']),
-                'iou_norefl': mean(result['norefl']['iou']), **result}
+        return {'plots': [p.name for p in self.val_plots.plots],
+                'iou_refl': mean(result['refl']['iou']),
+                'iou_norefl': mean(result['norefl']['iou']),
+                'f1_refl': mean(result['refl']['f1']),
+                'bal_acc_refl': mean(result['refl']['bal_acc']),
+                'f1_norefl': mean(result['norefl']['f1']),
+                'bal_acc_norefl': mean(result['norefl']['bal_acc']),
+                **result}
 
     def _print_sites(self, cubes):
         plots = self.train_plots
@@ -298,6 +352,8 @@ class Trainer:
         for i, name in enumerate(val['plots']):
             print(f"  {name:<14}{r['iou'][i]:7.3f}{r['prec'][i]:7.3f}{r['rec'][i]:7.3f}   {n['iou'][i]:12.3f}",
                   flush=True)
+        print(f"  site mean: IoU {val['iou_refl']:.3f}  F1 {val['f1_refl']:.3f}  "
+              f"bal_acc {val['bal_acc_refl']:.3f}   IoU no refl {val['iou_norefl']:.3f}", flush=True)
         os.makedirs(self.out_dir, exist_ok=True)
         path = os.path.join(self.out_dir, 'history.csv')
         new = not os.path.exists(path)
@@ -305,10 +361,24 @@ class Trainer:
             w = csv.writer(f)
             if new:
                 w.writerow(['epoch', 'lr', 'loss', 'bce', 'overlap', 'contrast', 'batches', 'skipped',
-                            'iou_refl', 'iou_norefl', 'seconds'])
+                            'iou_refl', 'iou_norefl', 'seconds', 'f1_refl', 'bal_acc_refl'])
             w.writerow([self.epoch + 1, f"{lr:.6g}", f"{stats['total']:.5f}", f"{stats['bce']:.5f}",
                         f"{stats['overlap']:.5f}", f"{stats['contrast']:.5f}", stats['batches'], self.skipped,
-                        f"{val['iou_refl']:.5f}", f"{val['iou_norefl']:.5f}", f"{seconds:.1f}"])
+                        f"{val['iou_refl']:.5f}", f"{val['iou_norefl']:.5f}", f"{seconds:.1f}",
+                        f"{val['f1_refl']:.5f}", f"{val['bal_acc_refl']:.5f}"])
+        if self.writer is None:
+            try:
+                from torch.utils.tensorboard import SummaryWriter
+                self.writer = SummaryWriter(os.path.join(self.out_dir, 'tb'))
+            except ImportError:
+                pass
+        if self.writer is not None:
+            step = self.epoch + 1
+            self.writer.add_scalar('loss', stats['total'], step)
+            self.writer.add_scalar('val/wood_iou', val['iou_refl'], step)
+            self.writer.add_scalar('val/wood_f1', val['f1_refl'], step)
+            self.writer.add_scalar('val/balanced_accuracy', val['bal_acc_refl'], step)
+            self.writer.flush()
         if self.cfg.wandb:
             import wandb
             wandb.log({'loss': stats['total'], 'iou_refl': val['iou_refl'], 'iou_norefl': val['iou_norefl'],

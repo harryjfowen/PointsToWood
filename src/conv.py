@@ -55,7 +55,8 @@ def sparsemax(z):
 
 def eig3(M):
     """Eigenvalues (ascending) of the symmetric part of 3x3 matrices, closed form, in the input dtype."""
-    M = (M + M.transpose(-1, -2)) * 0.5
+    dtype = M.dtype
+    M = (M.float() + M.float().transpose(-1, -2)) * 0.5
     a, b, c = M[:, 0, 0], M[:, 0, 1], M[:, 0, 2]
     d, e = M[:, 1, 1], M[:, 1, 2]
     f = M[:, 2, 2]
@@ -63,14 +64,16 @@ def eig3(M):
     q = p1 / 3.0
     p2 = a * d - b * b + a * f - c * c + d * f - e * e
     p3 = a * (d * f - e * e) - b * (b * f - c * e) + c * (b * e - c * d)
-    pp = (3.0 * p2 - p1 * p1) / 9.0
+    neg_pp = (p1 * p1 - 3.0 * p2) / 9.0
     r = (2.0 * p1 ** 3 - 9.0 * p1 * p2 + 27.0 * p3) / 54.0
-    phi = torch.acos((r / (-pp).clamp(min=1e-8).sqrt().pow(3)).clamp(-1.0, 1.0)) / 3.0
-    s = 2.0 * (-pp).clamp(min=0.0).sqrt()
+    safe_sqrt = neg_pp.clamp(min=1e-12).sqrt()
+    cos_arg = (r / safe_sqrt.pow(3)).clamp(-1.0 + 1e-6, 1.0 - 1e-6)
+    phi = torch.acos(cos_arg) / 3.0
+    s = 2.0 * torch.where(neg_pp > 1e-12, safe_sqrt, torch.zeros_like(neg_pp))
     vals = torch.stack([q + s * torch.cos(phi + 2 * math.pi / 3),
                         q + s * torch.cos(phi + 4 * math.pi / 3),
                         q + s * torch.cos(phi)], dim=1)
-    return torch.nan_to_num(vals.sort(dim=1).values, nan=0.0, posinf=0.0, neginf=0.0)
+    return torch.nan_to_num(vals.sort(dim=1).values, nan=0.0, posinf=0.0, neginf=0.0).to(dtype)
 
 
 def _strength_weights(beta, r, dst, n):

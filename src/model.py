@@ -28,7 +28,7 @@ LOOPS = (1, 4, 1)    # the middle stage's block list runs 4 times, with its own 
 DROP_PATH = 0.1
 FINE = 32            # channels of the fine per-point feature
 CONTRAST_DIM = 32
-CONTACT = 0.05       # contrast edges: neighbours within 5 cm
+CONTACT = 0.065      # contrast edges: neighbours within 6.5 cm (bridges missing 2 cm twig cells)
 
 
 def grid_cells(pos, refl, batch, cell):
@@ -103,29 +103,36 @@ class Stage(nn.Module):
         self.blocks = nn.ModuleList([
             Block(c_out, DROP_PATH * (first_block + i + 1) / total) for i in range(BLOCKS[level - 1])])
 
-    def forward(self, x, pos, batch, refl):
+    @torch.no_grad()
+    def build_graph(self, pos, batch, refl):
         cluster, pos_c, refl_c, batch_c = grid_cells(pos, refl, batch, self.cell)
         n_c = pos_c.size(0)
         row, col, dist, rank = neighbours(pos_c, batch_c, pos, batch, self.radius)
-        dist = dist.to(pos.dtype)
-        n_in = scatter_add(torch.ones_like(dist), row, dim=0, dim_size=n_c)
+        n_in = scatter_add(torch.ones_like(dist, dtype=pos.dtype), row, dim=0, dim_size=n_c)
         density = torch.log1p(n_in) / math.log1p(COUNT_SCALE)
-
-        p_in = torch.cat([pos / self.radius, refl.unsqueeze(1)], dim=1)
-        p_out = torch.cat([pos_c / self.radius, refl_c.unsqueeze(1), density.unsqueeze(1)], dim=1)
-        x, M_b, M_d = self.conv(x, p_in, p_out, col, row, rank)
-
         f_row, f_col, _, f_rank = neighbours(pos_c, batch_c, pos_c, batch_c, self.radius)
         keep = (f_rank >= 1) & (f_rank <= K_FOLLOW)      # rank 0 is the point itself
         m_dst, m_src = f_row[keep], f_col[keep]
+        has = (scatter_add(torch.ones_like(m_dst, dtype=pos.dtype), m_dst, dim=0, dim_size=n_c) > 0).to(pos.dtype)
+        return cluster, pos_c, batch_c, refl_c, density, row, col, rank, m_src, m_dst, has
+
+    def _run(self, x, pos, refl, pos_c, batch_c, refl_c, density, row, col, rank, m_src, m_dst, has):
+        p_in = torch.cat([pos / self.radius, refl.unsqueeze(1)], dim=1)
+        p_out = torch.cat([pos_c / self.radius, refl_c.unsqueeze(1), density.unsqueeze(1)], dim=1)
+        x, M_b, M_d = self.conv(x, p_in, p_out, col, row, rank)
         align = follow_align(pos_c, m_src, m_dst, M_b, M_d)
-        has = (scatter_add(torch.ones_like(m_dst, dtype=x.dtype), m_dst, dim=0, dim_size=n_c) > 0).to(x.dtype)
+        has_x = has.to(x.dtype)
         for loop in range(self.loops):
             if self.loop_offset is not None:
                 x = x + self.loop_offset[loop]
             for block in self.blocks:
-                x = block(x, batch_c, m_src, m_dst, align, has)
-        return x, pos_c, batch_c, refl_c, cluster, (m_src, m_dst, align, has)
+                x = block(x, batch_c, m_src, m_dst, align, has_x)
+        return x, align
+
+    def forward(self, x, pos, batch, refl):
+        cluster, pos_c, batch_c, refl_c, density, row, col, rank, m_src, m_dst, has = self.build_graph(pos, batch, refl)
+        x, align = self._run(x, pos, refl, pos_c, batch_c, refl_c, density, row, col, rank, m_src, m_dst, has)
+        return x, pos_c, batch_c, refl_c, cluster, (m_src, m_dst, align, has.to(x.dtype))
 
 
 def follow_align(pos_c, src, dst, M_b, M_d):
@@ -219,12 +226,17 @@ class PointsToWood(nn.Module):
         nn.init.constant_(self.classifier.bias, -0.5)
         self.contrast = None
 
+    def _run_stage(self, stage, x, pos, b, refl, run):
+        cluster, pos_c, batch_c, refl_c, density, row, col, rank, m_src, m_dst, has = stage.build_graph(pos, b, refl)
+        x, align = run(stage._run, x, pos, refl, pos_c, batch_c, refl_c, density, row, col, rank, m_src, m_dst, has)
+        return x, pos_c, batch_c, refl_c, cluster, (m_src, m_dst, align, has.to(x.dtype))
+
     def forward(self, batch):
         pos, refl, b = batch.pos, batch.reflectance, batch.batch
         run = (lambda f, *a: checkpoint(f, *a, use_reentrant=False)) if self.training else (lambda f, *a: f(*a))
-        x1, pos1, b1, refl1, cl1, g1 = run(self.stage1, None, pos, b, refl)
-        x2, pos2, b2, refl2, cl2, g2 = run(self.stage2, x1, pos1, b1, refl1)
-        x3, _, _, _, cl3, _ = run(self.stage3, x2, pos2, b2, refl2)
+        x1, pos1, b1, refl1, cl1, g1 = self._run_stage(self.stage1, None, pos, b, refl, run)
+        x2, pos2, b2, refl2, cl2, g2 = self._run_stage(self.stage2, x1, pos1, b1, refl1, run)
+        x3, _, _, _, cl3, _ = self._run_stage(self.stage3, x2, pos2, b2, refl2, run)
         fine = fine_features(self.fine, pos, refl, pos1[cl1], refl1[cl1], self.stage1.cell)
         d3 = self.up3(x3, cl3, x2)
         d3 = run(self.follow2, d3, b2, *g2)
@@ -247,7 +259,7 @@ class PointsToWood(nn.Module):
         cnt2 = scatter_add(ones, cl_pts2, dim=0, dim_size=n2).clamp(min=1.0)
         share2 = scatter_add(y, cl_pts2, dim=0, dim_size=n2) / cnt2
         p_row, p_col, _, p_rank = neighbours(batch.pos, batch.batch, batch.pos, batch.batch, CONTACT)
-        keep = (p_row != p_col) & (p_rank <= 16)   # two points may share a place after augmentation
+        keep = (p_row != p_col) & (p_rank <= 32)   # enough slots so dense needles do not evict twig neighbours
         point_edges = torch.stack([p_col[keep], p_row[keep]])   # (neighbour, centre)
         levels = [(d1, point_edges, y), (d2, torch.stack(g1[:2]), share1), (d3, torch.stack(g2[:2]), share2)]
         return [(F.normalize(self.proj[k](feat), dim=1), graph, wood)
