@@ -10,7 +10,7 @@ import torch.nn.functional as F
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from src.model import PointsToWood, load_model, follow_align, grid_cells
+from src.model import PointsToWood, load_model, follow_align, grid_cells, CONTACT
 from src.conv import LineConv
 from src.neighbours import neighbours
 
@@ -118,7 +118,7 @@ def test_5_contrast_levels():
     z0, e0, w0 = levels[0]
     assert z0.shape == (n_pts, 32) and torch.allclose(z0.norm(dim=1), torch.ones(n_pts), atol=1e-5)
     dist0 = (b.pos[e0[0]] - b.pos[e0[1]]).norm(dim=1)
-    assert (dist0 <= 0.05 + 1e-6).all(), 'point edge longer than 5 cm'
+    assert (dist0 <= CONTACT + 1e-6).all(), 'point edge longer than CONTACT'
     assert torch.equal(w0, b.y), 'point share is the label'
     for lvl in (1, 2):
         z, e, w = levels[lvl]

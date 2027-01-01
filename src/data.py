@@ -9,8 +9,7 @@ import numpy as np
 import torch
 
 from src.stream import read_plot, cut_cubes, CORE, SPACING
-from src.augment import augment_cube, augment_cube_with_flag, mix_cubes, paint, MIX_PROB
-_DEFAULT_AUGMENT = augment_cube
+from src.augment import augment_cube, mix_cubes, paint, MIX_PROB
 
 SYNTHETIC = 'boreal3d'          # the site whose plots get made-up reflectance in training
 MEMORY = 0.7                    # running means of a home cell's scores
@@ -187,7 +186,7 @@ def iter_batches(cubes, order, budget, train, pin=False):
     cur, n = [], 0
     for i in order:
         pos, refl, y, core = cubes.cube(i)
-        clean = True
+        home = cubes.home[i]
         if train:
             # The donor is from the same site: a plot with brightness mixed into one without would
             # mark the wood by its brightness alone.
@@ -197,19 +196,16 @@ def iter_batches(cubes, order, budget, train, pin=False):
                                   cubes.capacity)
                 if mixed is not None:
                     pos, refl, y, core = mixed
-                    clean = False
+                    home = -1
             if cubes.plots.site_names[cubes.site[i]] == SYNTHETIC:
                 refl = paint(pos, y)
-            if augment_cube is _DEFAULT_AUGMENT:
-                pos, refl, y, core, aug_clean = augment_cube_with_flag(pos, refl, y, core)
-                clean = clean and aug_clean
-            else:
-                pos, refl, y, core = augment_cube(pos, refl, y, core)
+            pos, refl, y, core, fair = augment_cube(pos, refl, y, core)
+            home = home if fair else -1     # -1: says nothing about its place, so the sampler skips it
         if cur and n + len(pos) > budget:
             batch = _pack(cur)
             yield batch.pin() if pin else batch
             cur, n = [], 0
-        cur.append((pos, refl, y, core, cubes.home[i] if clean else -1))
+        cur.append((pos, refl, y, core, home))
         n += len(pos)
     if cur:
         batch = _pack(cur)

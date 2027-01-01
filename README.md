@@ -37,7 +37,7 @@ Output: `your_plot-ptw.ply` beside the input, with all input columns plus `predi
 - **Reflectance steers the network.** It decides which neighbours count, and separate directions are kept for bright and dim points.
 - **Features follow lines.** They are passed along the local bright and dim lines, on the way down and on the way back up.
 - **Exact neighbours within a fixed radius**, with an NVIDIA Warp hash grid.
-- **A new loss:** cross entropy, wood overlap (Lovász), and a contrast between wood and the leaf next to it.
+- **A new loss:** cross entropy, wood overlap (Lovász) in each cube, and a contrast between wood and the leaf next to it.
 - **Training can be stopped and resumed.**
 
 ---
@@ -106,21 +106,24 @@ python train.py --name ptw3 --resume            # carry on after a stop (repeat 
 | `--name` | `ptw3` | name of the run |
 | `--epochs` | 100 | epochs |
 | `--cubes` | 4000 | cubes drawn per epoch |
-| `--points` | 32768 | points per batch |
-| `--accumulate` | 8 | batches per optimiser step |
+| `--points` | fits the GPU | points per batch; a single cube never holds more than 32768 |
+| `--accumulate` | fits `--points` | batches per optimiser step (about 262,000 points per step in all) |
+| `--no-compile` | off | do not use `torch.compile` |
 | `--lr` | 1e-3 | highest learning rate |
 | `--resume` | off | carry on from the last epoch |
 | `--wandb` | off | log to Weights & Biases |
 
 Each epoch up to 60 fixed cubes of every validation plot are scored (wood IoU, precision and recall, with and without reflectance). The best model by mean wood IoU (every site counts the same) is saved to `model/<name>.pth`; `model/<name>-last.pth` holds the state to resume from. Every 10 epochs the val and eval plots are written out as classified point clouds to `results/<name>/val` and `results/<name>/eval`, for looking at. One CSV line per epoch goes to `results/<name>/history.csv`. Each epoch draws new cubes, cut at new positions, from all training plots. Places where the network almost has the right answer (probability near 0.4) are drawn more often; places it gets confidently wrong are not, because their labels are often wrong, and places that stop improving lose their extra share. The first and last tenth of the epochs draw evenly.
 
-One full batch needs roughly 8 GB for training (measured on a CPU in 16 bit), so a 16 GB GPU should do. Time your own card first; the script also shows whether `torch.compile` would help:
+The batch size is set to fill about two thirds of the GPU memory. 32,768 points need about 5 GB. Loss, wood IoU, F1 and balanced accuracy go to TensorBoard (`tensorboard --logdir results`). Time your own card first; the script also shows whether `torch.compile` would help:
 
 ```bash
 python tests/speed.py data/train/some_site/some_plot.ply
 ```
 
-If the GPU runs out of memory, lower `--points` (for example to 16384): the cubes are then cut smaller too.
+If the GPU runs out of memory, lower `--points`; below 32768 the cubes are cut smaller too.
+
+`scripts/gcp_train.sh` trains on a Google Cloud GPU: it makes the machine, trains, copies the results to a bucket and deletes the machine once they are saved. Run it without arguments to see its steps.
 
 ---
 
@@ -133,7 +136,7 @@ If the GPU runs out of memory, lower `--points` (for example to 16384): the cube
 5. Following: features are passed on between neighbouring cells along the local bright line (half the channels) and the local dim line (the other half), so the network does not rely on wood being the brighter class. The decoder does the same once at 5.2 and 3.2 cm, so the wider view travels along a twig instead of filling a box.
 6. Loops and fine step: the blocks of the 5.2 cm stage run four times with shared weights and a learned offset per loop; a last step at 2 cm gives each point its own answer.
 7. Decoder and norms: features are copied back cell by cell; every norm acts on one point alone, so a cube's answer never depends on the other cubes in the batch.
-8. Loss: binary cross entropy on core points, a Lovász overlap term for the wood class, and a contrastive boundary term (weight 0.1) at the 2 cm point, 3.2 cm and 5.2 cm levels.
+8. Loss: binary cross entropy on core points, a Lovász overlap term for the wood in each cube (so that a trunk does not drown the twigs of another cube in the batch), and a contrastive boundary term (weight 0.1) at the 2 cm point, 3.2 cm and 5.2 cm levels.
 
 ---
 

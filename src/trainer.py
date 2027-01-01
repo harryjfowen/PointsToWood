@@ -11,7 +11,7 @@ import numpy as np
 import torch
 
 from src.data import SYNTHETIC, Plots, Cubes, Sampler, iter_batches, near_miss, prefetch
-from src.loss import segmentation_loss
+from src.loss import FEW_WOOD, segmentation_loss
 from src.model import Block
 from src.stream import predict_plot, amp_for, CORE, CAP
 
@@ -28,8 +28,6 @@ VAL_CUBES = 60             # validation cubes per plot, the same ones every epoc
 MAX_BAD_RUN = 20           # consecutive skipped batches before the run stops
 LOG_EVERY = 25             # batches between progress lines
 OUTPUT_EVERY = 10          # epochs between written val and eval plots
-WOOD_FLOOR = 32.0          # soft wood-union floor in _score_cubes (~64 cm of twig)
-FN_FLOOR = 0.25            # keeps cold true wood (p_wood ~ 0.01) near uniform weight instead of 1/3
 TARGET_STEP_POINTS = CAP * 8
 BATCH_UNIT = 16384         # granularity when sizing batch points to GPU VRAM
 GB_PER_UNIT = 2.3          # measured ~4.9 GB for 32,768 pts (~0.5 GB fixed + ~2.2 GB per 16k pts)
@@ -208,8 +206,8 @@ class Trainer:
             used += len(batch.home)
             with torch.autocast(device_type=self.device.type, dtype=self.amp_dtype, enabled=self.amp_on):
                 logits = self.model(batch)
-            total, parts = segmentation_loss(logits, batch.y, batch.core, self.model.contrast,
-                                             batch=batch.batch, n_cubes=len(batch.home))
+            total, parts = segmentation_loss(logits, batch.y, batch.core, batch.batch, len(batch.home),
+                                             self.model.contrast)
             self._score_cubes(logits.detach(), batch, scores)
             (self.scaler.scale(total) if self.scaler else total).backward()
             for k, v in parts.items():
@@ -231,21 +229,17 @@ class Trainer:
         return {k: (v / max(n_batches, 1)).item() for k, v in totals.items()} | {'batches': n_batches}
 
     def _score_cubes(self, logits, batch, scores):
-        """Adds to each home cell's sums: soft wood-union near-miss score, wood-union error, and 1.
-        Skips cubes whose home < 0 (polluted by mix_cubes or destructive reflectance/wood-drop aug)."""
-        p_wood = torch.sigmoid(logits.float())
-        wood = batch.y > 0.5
-        chance = torch.where(wood, p_wood, 1.0 - p_wood)
-        nm = near_miss(chance)
-        nm = torch.where(wood, torch.maximum(nm, FN_FLOOR * (1.0 - chance)), nm)
-        union = torch.where(wood, 1.0, p_wood) * batch.core
-        per_cube = torch.zeros(4, len(batch.home), device=logits.device)
-        per_cube.index_add_(1, batch.batch,
-                            torch.stack([union * nm, union * (1.0 - chance), union, batch.core.float()]))
-        valid = (per_cube[3] > 0) & (batch.home >= 0)
-        denom = per_cube[2] + WOOD_FLOOR
-        out = torch.stack([per_cube[0] / denom, per_cube[1] / denom, torch.ones_like(denom)]) * valid
-        scores.index_add_(1, batch.home.clamp(min=0), out.double())
+        """Adds to each home cell's sums: near-miss score of a cube, its error, and 1. Both are means over the
+        core points that are wood or look like it, or the many easy leaves would hide a few missed twigs.
+        Cubes changed too much to stand for their place (home -1) are left out."""
+        p, y = torch.sigmoid(logits.float()), (batch.y > 0.5).float()
+        chance = torch.where(y > 0, p, 1 - p)
+        share = torch.maximum(p, y) * batch.core
+        sums = torch.zeros(3, len(batch.home), device=p.device)
+        sums.index_add_(1, batch.batch, torch.stack([near_miss(chance), 1 - chance, torch.ones_like(p)]) * share)
+        sums = sums / (sums[2] + FEW_WOOD)
+        sums[2] = 1
+        scores.index_add_(1, batch.home.clamp(min=0), (sums * (batch.home >= 0)).double())
 
     def _step(self, group, losses, progress):
         """One optimiser step over `group` accumulated batches, at the learning rate of `progress`.

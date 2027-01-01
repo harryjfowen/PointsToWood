@@ -175,7 +175,7 @@ def test_constant_reflectance_stays_constant():
     core = torch.ones(300, dtype=torch.bool)
     for seed in range(30):
         torch.manual_seed(seed)
-        _, r, _, _ = augment_cube(pos, refl, y, core)
+        _, r, _, _, _ = augment_cube(pos, refl, y, core)
         assert float(r.max() - r.min()) < 1e-6
 
 
@@ -186,9 +186,9 @@ def test_reflectance_augmentation_ignores_labels():
     core = torch.ones(400, dtype=torch.bool)
     for seed in range(10):
         torch.manual_seed(seed)
-        _, r_leaf, _, _ = augment_cube(pos, refl, torch.zeros(400), core)   # no wood: no sparse draw
+        _, r_leaf, _, _, _ = augment_cube(pos, refl, torch.zeros(400), core)   # no wood: no sparse draw
         torch.manual_seed(seed)
-        _, r_wood, _, _ = augment_cube(pos, refl, torch.ones(400), core)    # all wood: no sparse draw
+        _, r_wood, _, _, _ = augment_cube(pos, refl, torch.ones(400), core)    # all wood: no sparse draw
         assert torch.equal(r_leaf, r_wood)
 
 
@@ -284,6 +284,19 @@ def _fake_cubes(home, site):
     return FakeCubes(home, site)
 
 
+def test_cubes_changed_too_much_are_not_held_against_their_place():
+    g = torch.Generator().manual_seed(3)
+    pos, refl = torch.randn(400, 3, generator=g), torch.rand(400, generator=g) * 2 - 1
+    y, core, fair = (torch.rand(400, generator=g) < 0.3).float(), torch.ones(400, dtype=torch.bool), []
+    for seed in range(400):
+        torch.manual_seed(seed)
+        _, r, label, _, ok = augment_cube(pos, refl, y, core)
+        same = len(label) == 400 and float(r.max() - r.min()) > 0 and float(torch.corrcoef(torch.stack([r, refl]))[0, 1]) > 0
+        assert ok == same
+        fair.append(ok)
+    assert 0.45 < np.mean(fair) < 0.67       # 0.8 keep their wood, 0.7 of these their reflectance
+
+
 def test_sampler_gives_each_site_the_same_share_whatever_its_cube_count():
     # site 0: 1000 cubes in cells 0 and 1; site 1: 20 000 cubes in cell 2. Each gets half the draws.
     home = [0] * 500 + [1] * 500 + [2] * 20000
@@ -372,7 +385,7 @@ def test_donors_come_from_the_same_site(monkeypatch):
     """Leaf cubes of three sites: A and B have wood donors of their own, C has none. Every point of a
     mixed cube must carry its own site's reflectance code, and site C's cubes are never mixed."""
     monkeypatch.setattr(data_module, 'MIX_PROB', 1.0)
-    monkeypatch.setattr(data_module, 'augment_cube', lambda pos, refl, y, core: (pos, refl, y, core))
+    monkeypatch.setattr(data_module, 'augment_cube', lambda pos, refl, y, core: (pos, refl, y, core, True))
     g = torch.Generator().manual_seed(4)
     site_of, share, tensors = [], [], []
 
@@ -401,6 +414,7 @@ def test_donors_come_from_the_same_site(monkeypatch):
         assert codes == [100.0 * (site_of[i] + 1)], (i, codes)
         mixed += int((batch.batch == k).sum()) > 300
     assert mixed == 12  # every leaf cube of sites A and B, none of C
+    assert int((batch.home < 0).sum()) == 12   # a mixed cube says nothing about its place
 
 
 def test_nested_folders_and_links_are_found_and_duplicate_names_raise(tmp_path):
@@ -508,7 +522,7 @@ def test_validation_metrics_and_tensorboard_logging(tmp_path):
     header = rows[0].split(',')
     assert 'f1_refl' in header and 'bal_acc_refl' in header
     try:
-        from torch.utils.tensorboard import SummaryWriter  # noqa: F401
+        import torch.utils.tensorboard  # noqa: F401
         has_tb = True
     except ImportError:
         has_tb = False

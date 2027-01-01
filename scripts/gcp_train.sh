@@ -168,25 +168,32 @@ VM='$VM'
 ZONE='$z'
 PROJECT='$PROJECT'
 
-sync_gcs() {
-  gcloud storage rsync "results/\$RUN" "\$GCS_DST/results" --recursive --quiet 2>/dev/null || true
+sync_gcs() {   # fails when anything could not be uploaded
+  local failed=0 f
+  gcloud storage rsync "results/\$RUN" "\$GCS_DST/results" --recursive --quiet 2>/dev/null || failed=1
   for f in "model/\$RUN.pth" "model/\$RUN-last.pth"; do
-    [[ -f "\$f" ]] && gcloud storage cp "\$f" "\$GCS_DST/model/" --quiet 2>/dev/null || true
+    if [[ -f "\$f" ]]; then gcloud storage cp "\$f" "\$GCS_DST/model/" --quiet 2>/dev/null || failed=1; fi
   done
+  return \$failed
 }
 
 cleanup() {
-  local rc=\$?
+  local rc=\$? saved=0 try
   kill "\$SYNC_PID" 2>/dev/null || true
-  sync_gcs
-  if [[ "\$AUTO_DELETE" == "1" ]]; then
+  for try in 1 2 3; do
+    if sync_gcs; then saved=1; break; fi
+    sleep 20
+  done
+  if [[ "\$saved" == "0" ]]; then
+    echo "Finished with exit \$rc, but the upload to \$GCS_DST failed: VM \$VM is kept, and still costs money, until you delete it or it reaches its time limit."
+  elif [[ "\$AUTO_DELETE" == "1" ]]; then
     echo "Finished with exit \$rc and synced to \$GCS_DST. Self-deleting VM \$VM (\$ZONE)..."
     gcloud compute instances delete "\$VM" --zone="\$ZONE" --project="\$PROJECT" --quiet
   fi
   exit \$rc
 }
 
-( while sleep 120; do sync_gcs; done ) &
+( while sleep 120; do sync_gcs || true; done ) &
 SYNC_PID=\$!
 trap cleanup EXIT
 

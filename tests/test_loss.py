@@ -3,12 +3,19 @@ import math
 
 import torch
 
-from src.loss import (overlap_loss, segmentation_loss, _contrast_level,
-                      CONTRAST_WEIGHT, CONTRAST_LEVEL_WEIGHTS, OVERLAP_FLOOR, TEMPERATURE)
+from src.loss import (overlap_loss, segmentation_loss, _contrast_level, CONTRAST_WEIGHT, FEW_WOOD, LEVEL_WEIGHTS,
+                      TEMPERATURE)
 
 
 def _rng(seed):
     return torch.Generator().manual_seed(seed)
+
+
+def _one(p, y):
+    """The overlap loss of a single cube without the weight for few wood points."""
+    wood = y.sum()
+    share = wood / (wood + FEW_WOOD)
+    return overlap_loss(p, y, torch.zeros(len(y), dtype=torch.long), 1) / share.clamp(min=1e-9)
 
 
 def test_overlap_hard_predictions_equal_one_minus_iou():
@@ -21,7 +28,7 @@ def test_overlap_hard_predictions_equal_one_minus_iou():
         if y.sum() == 0:
             continue
         iou = ((p * y).sum() / ((p + y) > 0).float().sum())
-        assert abs(float(overlap_loss(p, y)) - float(1 - iou)) < 1e-5
+        assert abs(float(_one(p, y)) - float(1 - iou)) < 1e-5
         checked += 1
     assert checked > 30
 
@@ -30,7 +37,7 @@ def test_overlap_gradient_is_finite_and_nonzero():
     g = _rng(1)
     logits = torch.randn(500, generator=g, requires_grad=True)
     y = (torch.rand(500, generator=g) < 0.3).float()
-    loss = overlap_loss(torch.sigmoid(logits), y)
+    loss = _one(torch.sigmoid(logits), y)
     loss.backward()
     assert torch.isfinite(loss) and torch.isfinite(logits.grad).all()
     assert logits.grad.abs().sum() > 0
@@ -38,7 +45,7 @@ def test_overlap_gradient_is_finite_and_nonzero():
 
 def test_overlap_without_wood_is_exactly_zero_with_a_graph():
     p = torch.rand(100, requires_grad=True)
-    loss = overlap_loss(p, torch.zeros(100))
+    loss = _one(p, torch.zeros(100))
     assert float(loss.detach()) == 0.0
     loss.backward()
     assert p.grad is not None and float(p.grad.abs().sum()) == 0.0
@@ -49,7 +56,40 @@ def test_overlap_does_not_depend_on_point_order():
     p = torch.rand(300, generator=g)
     y = (torch.rand(300, generator=g) < 0.35).float()
     perm = torch.randperm(300, generator=g)
-    assert abs(float(overlap_loss(p, y)) - float(overlap_loss(p[perm], y[perm]))) < 1e-6
+    assert abs(float(_one(p, y)) - float(_one(p[perm], y[perm]))) < 1e-6
+
+
+def test_overlap_of_a_batch_is_the_weighted_mean_over_its_cubes():
+    g = _rng(7)
+    sizes, wood_share = [400, 3000, 250, 700], [0.5, 0.3, 0.0, 0.004]
+    p, y, cube, expect, weights = [], [], [], 0.0, 0.0
+    for c, (n, share) in enumerate(zip(sizes, wood_share)):
+        pc, yc = torch.rand(n, generator=g), (torch.rand(n, generator=g) < share).float()
+        w = float(yc.sum() / (yc.sum() + FEW_WOOD))
+        expect, weights = expect + w * float(_one(pc, yc)) if w else expect, weights + w
+        p.append(pc), y.append(yc), cube.append(torch.full((n,), c))
+    p, y, cube = torch.cat(p), torch.cat(y), torch.cat(cube)
+    perm = torch.randperm(len(p), generator=g)
+    assert abs(float(overlap_loss(p[perm], y[perm], cube[perm], 4)) - expect / weights) < 1e-5
+
+
+def test_stray_wood_labels_alone_count_for_little():
+    y = torch.zeros(20000)
+    y[[5, 9]] = 1
+    loss = overlap_loss(torch.full((20000,), 0.02), y, torch.arange(20000) // 10000, 2)
+    assert 0 < float(loss) < 0.1
+
+
+def test_twigs_keep_their_say_beside_a_trunk():
+    """120 missed twig points: their gradient must not shrink because a trunk shares the batch."""
+    def twig_gradient(with_trunk):
+        y = torch.cat([torch.ones(120), torch.zeros(4000), torch.ones(3500 * with_trunk)])
+        logits = torch.cat([torch.full((120,), -1.0), torch.full((4000,), -4.0), torch.full((3500 * with_trunk,), 4.0)])
+        logits.requires_grad_()
+        cube = (torch.arange(len(y)) >= 4120).long()
+        overlap_loss(torch.sigmoid(logits), y, cube, 2).backward()
+        return float(logits.grad[:120].abs().mean())
+    assert twig_gradient(1) > 0.4 * twig_gradient(0)
 
 
 def _double_loop(z, edges, wood):
@@ -120,45 +160,16 @@ def test_segmentation_loss_sums_terms_and_runs_in_fp32():
     logits = torch.randn(200, generator=g)
     y = (torch.rand(200, generator=g) < 0.3).float()
     core = torch.rand(200, generator=g) < 0.8
-    total, parts = segmentation_loss(logits.half(), y, core, None)
+    cube = (torch.arange(200) >= 90).long()
+    total, parts = segmentation_loss(logits.half(), y, core, cube, 2, None)
     assert total.dtype == torch.float32
     assert abs(float(total) - float(parts['bce'] + parts['overlap'])) < 1e-6
     z = torch.nn.functional.normalize(torch.randn(200, 32, generator=g), dim=1)
     edges = torch.randint(0, 200, (2, 600), generator=g)
     wood = y.clone()
-    total2, parts2 = segmentation_loss(logits, y, core, [(z, edges, wood)])
+    total2, parts2 = segmentation_loss(logits, y, core, cube, 2, [(z, edges, wood)])
     expect = parts2['bce'] + parts2['overlap'] + CONTRAST_WEIGHT * parts2['contrast']
     assert abs(float(total2) - float(expect)) < 1e-6
-
-
-def test_per_cube_overlap_matches_weighted_manual_and_protects_twig_cubes():
-    g = _rng(7)
-    # Cube 0: big trunk (300 wood), Cube 1: sparse twig (40 wood in 500 leaf), Cube 2: pure leaf (0 wood)
-    y0 = torch.cat([torch.ones(300), torch.zeros(100)])
-    y1 = torch.cat([torch.ones(40), torch.zeros(500)])
-    y2 = torch.zeros(200)
-    p0 = torch.rand(len(y0), generator=g)
-    p1 = torch.rand(len(y1), generator=g)
-    p2 = torch.rand(len(y2), generator=g)
-    p = torch.cat([p0, p1, p2])
-    y = torch.cat([y0, y1, y2])
-    cube = torch.cat([torch.zeros(len(y0), dtype=torch.long),
-                      torch.ones(len(y1), dtype=torch.long),
-                      torch.full((len(y2),), 2, dtype=torch.long)])
-    got = float(overlap_loss(p, y, cube=cube, n_cubes=3))
-    w0 = 300.0 / (300.0 + OVERLAP_FLOOR)
-    w1 = 40.0 / (40.0 + OVERLAP_FLOOR)
-    ref = (w0 * float(overlap_loss(p0, y0)) + w1 * float(overlap_loss(p1, y1))) / (w0 + w1)
-    assert abs(got - ref) < 1e-5, (got, ref)
-    # Order-invariant across shuffled points
-    perm = torch.randperm(len(p), generator=g)
-    assert abs(got - float(overlap_loss(p[perm], y[perm], cube=cube[perm], n_cubes=3))) < 1e-5
-    # Pure-leaf batch returns 0 with valid gradient
-    p_leaf = torch.rand(100, requires_grad=True)
-    loss_leaf = overlap_loss(p_leaf, torch.zeros(100), cube=torch.zeros(100, dtype=torch.long), n_cubes=2)
-    assert float(loss_leaf.detach()) == 0.0
-    loss_leaf.backward()
-    assert p_leaf.grad is not None and float(p_leaf.grad.abs().sum()) == 0.0
 
 
 def test_segmentation_loss_weights_three_contrast_levels():
@@ -170,5 +181,5 @@ def test_segmentation_loss_weights_three_contrast_levels():
     edges = torch.randint(0, 120, (2, 400), generator=g)
     edges = edges[:, edges[0] != edges[1]]
     c_single = float(_contrast_level(z, edges, y))
-    _, parts = segmentation_loss(logits, y, core, [(z, edges, y)] * 3)
-    assert abs(float(parts['contrast']) - sum(CONTRAST_LEVEL_WEIGHTS) * c_single) < 1e-5
+    _, parts = segmentation_loss(logits, y, core, torch.zeros(120, dtype=torch.long), 1, [(z, edges, y)] * 3)
+    assert abs(float(parts['contrast']) - sum(LEVEL_WEIGHTS) * c_single) < 1e-5

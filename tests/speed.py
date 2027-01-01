@@ -68,7 +68,7 @@ def step_times(batches, device, compiled):
     def train(b):
         with torch.autocast(device.type, dtype=dtype, enabled=on):
             logits = model(b)
-        segmentation_loss(logits, b.y, b.core, model.contrast)[0].backward()
+        segmentation_loss(logits, b.y, b.core, b.batch, len(b.home), model.contrast)[0].backward()
         model.zero_grad(set_to_none=True)
 
     @torch.inference_mode()
