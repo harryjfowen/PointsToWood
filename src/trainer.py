@@ -9,9 +9,8 @@ from dataclasses import dataclass
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 
-from src.data import SYNTHETIC, Plots, Cubes, Sampler, iter_batches, prefetch
+from src.data import SYNTHETIC, Plots, Cubes, Sampler, iter_batches, near_miss, prefetch
 from src.loss import segmentation_loss
 from src.stream import predict_plot, amp_for, CORE, CAP
 
@@ -23,7 +22,7 @@ BETA_RANGE = (0.85, 0.95)  # beta1 goes down during warm-up and back up
 WEIGHT_DECAY = 0.01
 CLIP_NORM = 1.0
 AVERAGE_MAX = 0.999
-UNIFORM_FRACTION = 0.10    # first share of the epochs: cubes drawn uniformly
+UNIFORM_FRACTION = 0.10    # first and last share of the epochs: cubes drawn uniformly within a site
 VAL_CUBES = 60             # validation cubes per plot, the same ones every epoch
 MAX_BAD_RUN = 20           # consecutive skipped batches before the run stops
 LOG_EVERY = 25             # batches between progress lines
@@ -157,13 +156,13 @@ class Trainer:
         torch.manual_seed(SEED + self.epoch)  # augmentation and dropout repeat on a resumed run
         cubes = self._cut(self.epoch)
         rng = np.random.default_rng(SEED + 10_000 + self.epoch)
-        uniform = self.epoch < UNIFORM_FRACTION * self.cfg.epochs
+        progress = (self.epoch + 0.5) / self.cfg.epochs
+        uniform = progress < UNIFORM_FRACTION or progress > 1 - UNIFORM_FRACTION
         order = self.sampler.draw(cubes, uniform, rng)
         if not self.table_shown:
             self._print_sites(cubes)
             self.table_shown = True
-        cube_sum = torch.zeros(self.train_plots.n_home, dtype=torch.float64, device=self.device)
-        cube_n = torch.zeros_like(cube_sum)
+        scores = torch.zeros(3, self.train_plots.n_home, dtype=torch.float64, device=self.device)
         self.model.train()
         totals = {k: torch.zeros((), dtype=torch.float64, device=self.device)
                   for k in ('total', 'bce', 'overlap', 'contrast')}
@@ -176,7 +175,7 @@ class Trainer:
             with torch.autocast(device_type=self.device.type, dtype=self.amp_dtype, enabled=self.amp_on):
                 logits = self.model(batch)
             total, parts = segmentation_loss(logits, batch.y, batch.core, self.model.contrast)
-            self._add_cube_losses(logits, batch, cube_sum, cube_n)
+            self._score_cubes(logits.detach(), batch, scores)
             (self.scaler.scale(total) if self.scaler else total).backward()
             for k, v in parts.items():
                 totals[k] += v
@@ -192,18 +191,19 @@ class Trainer:
                       flush=True)
         if group:
             self._step(group, group_losses, self._progress(used))
-        self.sampler.update(cube_sum.cpu(), cube_n.cpu())
+        self.sampler.update(*scores.cpu())
         self.model.contrast = None
         return {k: (v / max(n_batches, 1)).item() for k, v in totals.items()} | {'batches': n_batches}
 
-    def _add_cube_losses(self, logits, batch, cube_sum, cube_n):
-        """Mean BCE of each cube (core points) into the sampler's per-home-cell sums. No sync."""
-        bce = F.binary_cross_entropy_with_logits(logits.float(), batch.y, reduction='none') * batch.core
-        s = torch.zeros(len(batch.home), device=bce.device).index_add_(0, batch.batch, bce.detach())
-        c = torch.zeros(len(batch.home), device=bce.device).index_add_(0, batch.batch, batch.core.float())
-        has = (c > 0).double()
-        cube_sum.index_add_(0, batch.home, (s / c.clamp(min=1)).double() * has)
-        cube_n.index_add_(0, batch.home, has)
+    def _score_cubes(self, logits, batch, scores):
+        """Adds to each home cell's sums: mean near-miss score of a cube's core points, mean error, and 1."""
+        chance = torch.sigmoid(torch.where(batch.y > 0.5, logits.float(), -logits.float()))
+        per_cube = torch.zeros(3, len(batch.home), device=logits.device)
+        per_cube.index_add_(1, batch.batch, torch.stack([near_miss(chance), 1 - chance, torch.ones_like(chance)])
+                            * batch.core)
+        has = per_cube[2] > 0
+        per_cube = per_cube / per_cube[2].clamp(min=1) * has
+        scores.index_add_(1, batch.home, per_cube.double())
 
     def _step(self, group, losses, progress):
         """One optimiser step over `group` accumulated batches, at the learning rate of `progress`.
@@ -349,4 +349,4 @@ class Trainer:
             self.scaler.load_state_dict(state['scaler'])
         self.epoch, self.steps = state['epoch'], state['steps']
         self.best, self.skipped = state['best'], state['skipped']
-        self.sampler.memory = state['memory']
+        self.sampler.memory = state['memory'].cpu()

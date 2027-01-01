@@ -12,7 +12,9 @@ from src.stream import read_plot, cut_cubes, CORE, SPACING
 from src.augment import augment_cube, mix_cubes, paint, MIX_PROB
 
 SYNTHETIC = 'boreal3d'          # the site whose plots get made-up reflectance in training
-MEMORY = 0.9                    # running mean of a home cell's loss
+MEMORY = 0.7                    # running means of a home cell's scores
+IMPROVED = 0.95                 # a home cell improves when its error falls below this share of its lowest
+PATIENCE = 10                   # epochs seen without improving that halve a home cell's extra share
 WEIGHT_MIN, WEIGHT_MAX = 1 / 3, 3.0
 DONE = object()
 
@@ -207,45 +209,60 @@ def iter_batches(cubes, order, budget, train, pin=False):
         yield batch.pin() if pin else batch
 
 
+def near_miss(chance):
+    """How much a point deserves another look, from the probability given to its right answer: 1 at 0.4, where
+    the network almost has it; little where it is right already; and little where it is confidently wrong,
+    which is mostly a wrong label (0.05 at a probability of 0.01)."""
+    return chance * (1 - chance) ** 1.5 / (0.4 * 0.6 ** 1.5)
+
+
 class Sampler:
-    """Draws cubes for an epoch. The draws are split equally between the sites in the cut. Within a site
-    each home cell keeps a running mean of its loss, and a cube is drawn with weight
-    clip(its cell's mean / mean over the site's seen cells, 1/3, 3). Unseen cells weigh 1. Some epochs
-    are uniform within each site."""
+    """Draws the cubes of an epoch: the same number from every site, and no cube twice unless a site has too
+    few. Within a site, places (2 m home cells) full of near misses are drawn up to three times as often as
+    the average place, the others down to a third. A place that stops improving loses that extra share: its
+    labels are probably wrong or cannot be told from the points.
+
+    memory holds four rows per home cell: running mean of the near-miss score, running mean of the error
+    (1 - probability of the right answer), the lowest error so far, and the epochs seen since it last fell."""
 
     def __init__(self, plots, draws):
         self.home_site = plots.home_site
         self.n_sites = len(plots.site_names)
-        self.memory = torch.full((plots.n_home,), float('nan'), dtype=torch.float64)
+        self.memory = torch.full((4, plots.n_home), float('nan'), dtype=torch.float64)
         self.draws = draws
 
-    def draw(self, cubes, uniform, rng):
-        mem = self.memory.numpy()
-        seen = np.isfinite(mem)
+    def weights(self, cubes):
+        near, _, _, stuck = self.memory.numpy()
+        seen = np.isfinite(near)
         count = np.bincount(self.home_site[seen], minlength=self.n_sites)
-        total = np.bincount(self.home_site[seen], weights=mem[seen], minlength=self.n_sites)
-        site_mean = np.where(count > 0, total / np.maximum(count, 1), np.nan)
-        cell = mem[cubes.home]
-        if uniform:
-            w = np.ones(len(cubes))
-        else:
-            w = np.where(np.isnan(cell), 1.0, np.clip(cell / site_mean[cubes.site], WEIGHT_MIN, WEIGHT_MAX))
+        total = np.bincount(self.home_site[seen], weights=near[seen], minlength=self.n_sites)
+        site_mean = np.maximum(total / np.maximum(count, 1), 1e-12)
+        w = np.clip(near / site_mean[self.home_site], WEIGHT_MIN, WEIGHT_MAX)
+        w = np.where(w > 1, 1 + (w - 1) * 0.5 ** (stuck / PATIENCE), w)
+        return np.where(seen, w, 1.0)[cubes.home]
+
+    def draw(self, cubes, uniform, rng):
+        w = np.ones(len(cubes)) if uniform else self.weights(cubes)
         sites = np.unique(cubes.site)
         quota = np.full(len(sites), self.draws // len(sites))
         quota[rng.permutation(len(sites))[:self.draws % len(sites)]] += 1
         picks = []
         for s, q in zip(sites, quota):
             idx = np.flatnonzero(cubes.site == s)
-            picks.append(rng.choice(idx, size=q, p=w[idx] / w[idx].sum()))
+            picks += [idx] * (q // len(idx))    # a small site: every cube, as often as it goes
+            picks.append(rng.choice(idx, size=q % len(idx), p=w[idx] / w[idx].sum(), replace=False))
         return rng.permutation(np.concatenate(picks))
 
-    def update(self, sums, counts):
-        """sums, counts: per home cell, summed over this epoch's cubes (tensors)."""
+    def update(self, near, error, counts):
+        """Sums of both scores over this epoch's cubes, and the number of cubes, per home cell."""
         seen = counts > 0
-        mean = sums[seen] / counts[seen]
-        old = self.memory[seen]
-        fresh = torch.isnan(old)
-        self.memory[seen] = torch.where(fresh, mean, MEMORY * old + (1 - MEMORY) * mean)
+        old = self.memory[:, seen]
+        new = torch.stack([near[seen], error[seen]]) / counts[seen]
+        fresh = torch.isnan(old[0])
+        mean = torch.where(fresh, new, MEMORY * old[:2] + (1 - MEMORY) * new)
+        better = fresh | (mean[1] < IMPROVED * old[2])
+        self.memory[:, seen] = torch.stack([mean[0], mean[1], torch.where(better, mean[1], old[2]),
+                                            torch.where(better, 0.0, old[3] + 1)])
 
 
 def prefetch(batches, depth=4):

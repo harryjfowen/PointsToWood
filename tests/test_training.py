@@ -20,7 +20,7 @@ sys.path.insert(0, ROOT)
 from src import data as data_module
 from src import trainer as trainer_module
 from src.augment import augment_cube, mix_cubes
-from src.data import Plots, Cubes, Sampler, iter_batches
+from src.data import Plots, Cubes, Sampler, iter_batches, near_miss
 from src.io import load_file, save_file
 from src.model import PointsToWood, load_model
 from src.stream import cut_cubes, SPACING
@@ -295,21 +295,52 @@ def test_sampler_gives_each_site_the_same_share_whatever_its_cube_count():
     assert np.allclose(share, [0.5, 0.5], atol=0.01), share
 
 
-def test_sampler_weights_cubes_by_loss_within_a_site_and_clips_them():
+def test_near_miss_peaks_just_below_the_cut_and_ignores_confident_errors():
+    chance = torch.linspace(0, 1, 101)
+    score = near_miss(chance)
+    assert abs(float(chance[score.argmax()]) - 0.4) < 1e-6 and abs(float(score.max()) - 1) < 1e-6
+    assert float(score[1]) < 0.06 and float(score[99]) < 0.01 and float(score[35]) > 0.95
+
+
+def test_sampler_weights_cubes_by_near_misses_within_a_site_and_clips_them():
     # site 0: four cells of 250 cubes; site 1: one cell of 1000 cubes (unseen, so weight 1 throughout)
     cubes = _fake_cubes([0] * 250 + [1] * 250 + [2] * 250 + [3] * 250 + [4] * 1000,
                         [0] * 1000 + [1] * 1000)
-    sampler = Sampler(_fake_plots([0, 0, 0, 0, 1], 2), draws=60000)
-    # site 0 losses 100, 1, 1, 0.01: mean 25.5. Weights clip(3.9, 1/3, 3) = 3 for cell 0 and
-    # clip(0.039) = 1/3 for cells 1 to 3, so cell 0 takes 3 / 4 of the site's draws.
-    sampler.memory = torch.tensor([100.0, 1.0, 1.0, 0.01, float('nan')], dtype=torch.float64)
-    draws = sampler.draw(cubes, uniform=False, rng=np.random.default_rng(0))
+    sampler = Sampler(_fake_plots([0, 0, 0, 0, 1], 2), draws=200)
+    # site 0 scores 0.9, 0.01, 0.01, 0.001: mean 0.23, so weights 3, 1/3, 1/3, 1/3.
+    sampler.memory[0, :4] = torch.tensor([0.9, 0.01, 0.01, 0.001])
+    sampler.memory[3, :4] = 0
+    assert np.allclose(np.unique(sampler.weights(cubes)), [1 / 3, 1, 3])
+    sampler.memory[3, 0] = data_module.PATIENCE     # cell 0 has been stuck: half of its extra share is left
+    assert np.allclose(np.unique(sampler.weights(cubes)), [1 / 3, 1, 2])
+    sampler.memory[3, 0] = 0
+    rng = np.random.default_rng(0)
+    draws = np.concatenate([sampler.draw(cubes, uniform=False, rng=rng) for _ in range(200)])
     in_site0 = draws[cubes.site[draws] == 0]
-    assert abs(np.mean(cubes.home[in_site0] == 0) - 0.75) < 0.01
-    assert abs(np.mean(cubes.site[draws] == 0) - 0.5) < 0.01
-    uniform = sampler.draw(cubes, uniform=True, rng=np.random.default_rng(1))
-    in_site0 = uniform[cubes.site[uniform] == 0]
-    assert np.allclose(np.bincount(cubes.home[in_site0], minlength=4)[:4] / len(in_site0), 0.25, atol=0.01)
+    assert len(in_site0) == 200 * 100
+    assert abs(np.mean(cubes.home[in_site0] == 0) - 0.75) < 0.05    # 3 of 4, a little less without repeats
+
+
+def test_no_cube_is_drawn_twice_unless_its_site_has_too_few():
+    cubes = _fake_cubes([0] * 30 + [1] * 1000, [0] * 30 + [1] * 1000)
+    sampler = Sampler(_fake_plots([0, 1], 2), draws=200)
+    times = np.bincount(sampler.draw(cubes, uniform=False, rng=np.random.default_rng(0)), minlength=1030)
+    assert times[:30].sum() == times[30:].sum() == 100
+    assert set(times[:30]) == {3, 4} and times[30:].max() == 1
+
+
+def test_places_that_never_improve_lose_their_extra_share():
+    """Cell 0 keeps being half wrong (labels that cannot be learned), cell 1 starts the same and improves."""
+    cubes = _fake_cubes([0] * 10 + [1] * 10 + [2] * 80, [0] * 100)
+    sampler = Sampler(_fake_plots([0, 0, 0], 1), draws=10)
+    history = []
+    for epoch in range(40):
+        error = torch.tensor([0.5, 0.5 * 0.985 ** epoch, 0.02], dtype=torch.float64)
+        sampler.update(near_miss(1 - error), error, torch.ones(3, dtype=torch.float64))
+        history.append(sampler.weights(cubes)[[0, 10, 99]])
+    history = np.array(history)
+    assert history[1, 0] > 1.3 and history[-1, 0] < 1.15, history[:, 0]
+    assert history[25, 1] > history[25, 0] + 0.1, history[25]
 
 
 def test_schedule_runs_up_then_down_like_onecycle():
@@ -323,12 +354,16 @@ def test_schedule_runs_up_then_down_like_onecycle():
     assert all(b <= a for a, b in zip(lrs[20:], lrs[21:]))   # falling after it
 
 
-def test_sampler_memory_update_is_a_running_mean():
+def test_sampler_memory_holds_running_means_the_lowest_error_and_the_epochs_since():
     sampler = Sampler(_fake_plots([0, 1], 2), draws=1)
-    sampler.update(torch.tensor([2.0, 0.0], dtype=torch.float64), torch.tensor([2.0, 0.0], dtype=torch.float64))
-    assert float(sampler.memory[0]) == 1.0 and math.isnan(float(sampler.memory[1]))
-    sampler.update(torch.tensor([4.0, 0.0], dtype=torch.float64), torch.tensor([1.0, 0.0], dtype=torch.float64))
-    assert abs(float(sampler.memory[0]) - (0.9 * 1.0 + 0.1 * 4.0)) < 1e-12
+    one = lambda v: torch.tensor([v, 0.0], dtype=torch.float64)
+    sampler.update(one(1.6), one(1.0), one(2.0))
+    assert sampler.memory[:, 0].tolist() == [0.8, 0.5, 0.5, 0] and torch.isnan(sampler.memory[:, 1]).all()
+    sampler.update(one(0.4), one(0.5), one(1.0))    # no better
+    sampler.update(one(0.4), one(0.5), one(1.0))
+    assert np.allclose(sampler.memory[:, 0], [0.7 * (0.7 * 0.8 + 0.3 * 0.4) + 0.3 * 0.4, 0.5, 0.5, 2])
+    sampler.update(one(0.4), one(0.1), one(1.0))    # better
+    assert np.allclose(sampler.memory[1:, 0], [0.38, 0.38, 0])
 
 
 # ---------------------------------------------------------------- trainer
